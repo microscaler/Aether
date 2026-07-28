@@ -1,0 +1,12 @@
+# Workspace-wide cargo configuration.
+
+[env]
+# Keep pact contract files in the single, top-level workspace `target/` instead
+# of a per-crate `crates/<name>/target/pacts`.
+#
+# pact_consumer writes to $PACT_OUTPUT_DIR, falling back to `target/pacts`
+# relative to each test's crate directory — which is what created the stray
+# `crates/aether-aggregator/target/` dir. `relative = true` resolves this path
+# against the workspace root (the parent of this `.cargo/` dir), so every crate's
+# pact tests write to one place: <workspace>/target/pacts.
+PACT_OUTPUT_DIR = { value = "target/pacts", relative = true }

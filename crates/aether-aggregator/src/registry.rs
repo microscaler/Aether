@@ -6,6 +6,14 @@
 use std::collections::HashMap;
 use tokio::time::Instant;
 
+/// Compute pool: blades that run lightweight (Firecracker) workloads.
+pub const POOL_COMPUTE: &str = "COMPUTE";
+/// Infra pool: nodes that run full (QEMU) VMs.
+pub const POOL_INFRA: &str = "INFRA";
+/// Storage pool: nodes that own the JBOD and serve iSCSI-exported ZVOLs. These
+/// do **not** host workloads and must be excluded from the placement auction.
+pub const POOL_STORAGE: &str = "STORAGE";
+
 /// Metadata stored for each active registered node daemon.
 #[derive(Clone, Debug)]
 pub struct NodeInfo {
@@ -13,7 +21,7 @@ pub struct NodeInfo {
     pub node_id: String,
     /// Private control plane gRPC endpoint (mTLS).
     pub grpc_endpoint: String,
-    /// Pool profile allocation: "COMPUTE" or "INFRA".
+    /// Pool profile allocation: `COMPUTE`, `INFRA`, or `STORAGE`.
     pub pool: String,
     /// Ephemeral attestation token for heartbeat and commands.
     pub token: String,
@@ -92,6 +100,36 @@ impl NodeRegistry {
     pub fn get_active_nodes(&self) -> Vec<NodeInfo> {
         self.nodes.values().cloned().collect()
     }
+
+    /// Returns the active nodes in a given pool (e.g. [`POOL_STORAGE`]).
+    pub fn nodes_in_pool(&self, pool: &str) -> Vec<NodeInfo> {
+        self.nodes
+            .values()
+            .filter(|n| n.pool == pool)
+            .cloned()
+            .collect()
+    }
+
+    /// Returns nodes eligible to host workloads (everything but [`POOL_STORAGE`]).
+    /// Used by the placement auction so storage nodes are never bid.
+    pub fn schedulable_nodes(&self) -> Vec<NodeInfo> {
+        self.nodes
+            .values()
+            .filter(|n| n.pool != POOL_STORAGE)
+            .cloned()
+            .collect()
+    }
+
+    /// Pick one active node from `pool`, deterministically (lowest node id), or
+    /// `None` if the pool is empty. Used to resolve a storage node for volume
+    /// provisioning.
+    pub fn pick_in_pool(&self, pool: &str) -> Option<NodeInfo> {
+        self.nodes
+            .values()
+            .filter(|n| n.pool == pool)
+            .min_by(|a, b| a.node_id.cmp(&b.node_id))
+            .cloned()
+    }
 }
 
 #[cfg(test)]
@@ -168,5 +206,42 @@ mod tests {
 
         // Deregistering non-existent node returns None
         assert!(registry.deregister("blade-02").is_none());
+    }
+
+    #[test]
+    fn pool_aware_lookups() {
+        let mut registry = NodeRegistry::new();
+        registry.register(
+            "blade-01".to_string(),
+            "https://c1:50052".to_string(),
+            POOL_COMPUTE.to_string(),
+            "t".to_string(),
+        );
+        registry.register(
+            "storage-02".to_string(),
+            "https://s2:50052".to_string(),
+            POOL_STORAGE.to_string(),
+            "t".to_string(),
+        );
+        registry.register(
+            "storage-01".to_string(),
+            "https://s1:50052".to_string(),
+            POOL_STORAGE.to_string(),
+            "t".to_string(),
+        );
+
+        // Storage nodes are excluded from scheduling.
+        let schedulable = registry.schedulable_nodes();
+        assert_eq!(schedulable.len(), 1);
+        assert_eq!(schedulable[0].node_id, "blade-01");
+
+        assert_eq!(registry.nodes_in_pool(POOL_STORAGE).len(), 2);
+
+        // pick_in_pool is deterministic: lowest node id.
+        let picked = registry.pick_in_pool(POOL_STORAGE).unwrap();
+        assert_eq!(picked.node_id, "storage-01");
+        assert_eq!(picked.grpc_endpoint, "https://s1:50052");
+
+        assert!(registry.pick_in_pool("NONEXISTENT").is_none());
     }
 }

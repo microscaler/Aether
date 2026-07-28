@@ -327,6 +327,59 @@ mod tests {
         assert!(serialized.contains("\"smt\":false"));
     }
 
+    #[test]
+    fn test_cloud_init_drive_serialization() {
+        // Mirrors the drive layout execute_vm builds for a Firecracker microVM:
+        // a writable root device plus a read-only, non-root cloud-init seed.
+        let config = FirecrackerConfig {
+            boot_source: BootSource {
+                kernel_image_path: "/var/lib/aether/vmlinux".to_string(),
+                boot_args: "console=ttyS0".to_string(),
+            },
+            drives: vec![
+                Drive {
+                    drive_id: "rootfs".to_string(),
+                    path_on_host: "/img/root.ext4".to_string(),
+                    is_root_device: true,
+                    is_read_only: false,
+                },
+                Drive {
+                    drive_id: "cloudinit".to_string(),
+                    path_on_host: "/dev/shm/seed.iso".to_string(),
+                    is_root_device: false,
+                    is_read_only: true,
+                },
+            ],
+            machine_config: MachineConfig {
+                vcpu_count: 2,
+                mem_size_mib: 512,
+                smt: Some(false),
+            },
+            network_interfaces: Vec::new(),
+        };
+
+        let json = serde_json::to_value(&config).unwrap();
+        let drives = json.get("drives").and_then(|d| d.as_array()).unwrap();
+        assert_eq!(drives.len(), 2);
+
+        // Firecracker requires exactly one root device.
+        let root_count = drives
+            .iter()
+            .filter(|d| d["is_root_device"].as_bool() == Some(true))
+            .count();
+        assert_eq!(root_count, 1);
+
+        // The seed is attached read-only and non-root, using Firecracker's
+        // native snake_case field names.
+        let ci = drives
+            .iter()
+            .find(|d| d["drive_id"] == "cloudinit")
+            .unwrap();
+        assert_eq!(ci["is_root_device"], false);
+        assert_eq!(ci["is_read_only"], true);
+        assert_eq!(ci["path_on_host"], "/dev/shm/seed.iso");
+    }
+
     #[tokio::test]
     async fn test_mock_process_lifecycle() {
         let dir = tempdir().unwrap();

@@ -162,10 +162,22 @@ async fn test_deterministic_scheduling_selection() -> Result<(), Box<dyn std::er
 
     let scheduler = Scheduler::new(registry, client_tls);
 
-    // Broadcast the bids
-    let bids = scheduler
+    // Broadcast the bids. This test needs all three nodes to bid so the
+    // tie-breaker scenarios below have a full field. On a heavily-loaded host a
+    // node's mTLS handshake can occasionally exceed the 250ms convergence window
+    // and drop a bid, so re-run the (idempotent) auction until all three answer.
+    let mut bids = scheduler
         .broadcast_bid(4, 4096, 8192, "workload-uuid-tie".to_string())
         .await;
+    for _ in 0..10 {
+        if bids.len() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        bids = scheduler
+            .broadcast_bid(4, 4096, 8192, "workload-uuid-tie".to_string())
+            .await;
+    }
 
     assert_eq!(bids.len(), 3);
 

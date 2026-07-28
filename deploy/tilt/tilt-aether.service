@@ -1,0 +1,31 @@
+[Unit]
+Description=Tilt build/test watch for Project Aether
+Documentation=https://docs.tilt.dev
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# --- Adjust these two lines to match ms02 -----------------------------------
+# Path to your Aether checkout on the build host:
+WorkingDirectory=%h/Workspace/microscaler/Aether
+# Web UI port. MUST be free on ms02 — verify with:  ss -tlnp | grep 10750
+# If it's taken, change the port here (and reload: systemctl --user daemon-reload).
+ExecStart=/usr/bin/env tilt up --host 0.0.0.0 --port 10750 --stream
+# ----------------------------------------------------------------------------
+
+# Make sure cargo, nextest, and tilt are discoverable for a --user service.
+Environment=PATH=%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Point cargo at the host toolchain if it lives under $HOME:
+Environment=CARGO_HOME=%h/.cargo
+Environment=RUSTUP_HOME=%h/.rustup
+
+Restart=on-failure
+RestartSec=5
+# Give in-flight builds a moment to stop cleanly.
+TimeoutStopSec=30
+KillSignal=SIGINT
+
+[Install]
+WantedBy=default.target

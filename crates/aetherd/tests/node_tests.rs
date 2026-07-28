@@ -123,6 +123,7 @@ async fn test_node_execute_vm_validation() -> Result<(), Box<dyn std::error::Err
             cpu_limit: 2,
             memory_limit_bytes: 1024 * 1024 * 1024,
             image_uri: "docker://test".to_string(),
+            mac_address: String::new(),
         }))
         .await?;
 
@@ -141,6 +142,7 @@ async fn test_node_execute_vm_validation() -> Result<(), Box<dyn std::error::Err
             cpu_limit: 2,
             memory_limit_bytes: 1024 * 1024 * 1024,
             image_uri: "docker://test".to_string(),
+            mac_address: String::new(),
         }))
         .await;
 
@@ -190,6 +192,7 @@ async fn test_node_teardown_vm_validation() -> Result<(), Box<dyn std::error::Er
             cpu_limit: 2,
             memory_limit_bytes: 1024 * 1024 * 1024,
             image_uri: "docker://test".to_string(),
+            mac_address: String::new(),
         }))
         .await?;
     assert!(exec_res.into_inner().success);
@@ -255,6 +258,7 @@ async fn test_node_list_vms() -> Result<(), Box<dyn std::error::Error>> {
             cpu_limit: 2,
             memory_limit_bytes: 1024 * 1024 * 1024,
             image_uri: "docker://test".to_string(),
+            mac_address: String::new(),
         }))
         .await?;
 

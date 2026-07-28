@@ -37,9 +37,10 @@ impl Scheduler {
         disk_bytes: i64,
         workload_uuid: String,
     ) -> Vec<BidResponse> {
+        // Only bid nodes that can host workloads; storage nodes are excluded.
         let active_nodes = {
             let reg = self.registry.read().await;
-            reg.get_active_nodes()
+            reg.schedulable_nodes()
         };
 
         let mut set = tokio::task::JoinSet::new();

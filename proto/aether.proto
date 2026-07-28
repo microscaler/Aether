@@ -5,6 +5,7 @@ package aether;
 service AetherAggregator {
     rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
     rpc SendHeartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+    rpc PlaceWorkload(PlaceWorkloadRequest) returns (PlaceWorkloadResponse);
 }
 
 service AetherNode {
@@ -14,6 +15,13 @@ service AetherNode {
     rpc ListVMs(ListVMsRequest) returns (ListVMsResponse);
     rpc PrepareMigration(PrepareMigrationRequest) returns (PrepareMigrationResponse);
     rpc StartMigration(StartMigrationRequest) returns (StartMigrationResponse);
+}
+
+// Served by storage nodes: provision/deprovision network-attached VM disks
+// (ZVOL carved from the JBOD and exported as an iSCSI LUN on the storage fabric).
+service AetherStorage {
+    rpc ProvisionVolume(ProvisionVolumeRequest) returns (ProvisionVolumeResponse);
+    rpc DeprovisionVolume(DeprovisionVolumeRequest) returns (DeprovisionVolumeResponse);
 }
 
 message RegisterNodeRequest {
@@ -36,6 +44,21 @@ message HeartbeatResponse {
     bool success = 1;
 }
 
+message PlaceWorkloadRequest {
+    string name = 1;
+    int32 cpu_request = 2;
+    int64 memory_request_bytes = 3;
+    int64 disk_request_bytes = 4;
+    string image_uri = 5;
+}
+
+message PlaceWorkloadResponse {
+    bool success = 1;
+    string workload_uuid = 2;
+    string node_id = 3;
+    string error_message = 4;
+}
+
 message BidRequest {
     string workload_uuid = 1;
     int32 cpu_request = 2;
@@ -55,6 +78,9 @@ message ExecuteVMRequest {
     int32 cpu_limit = 4;
     int64 memory_limit_bytes = 5;
     string image_uri = 6;
+    // Stable MAC address for the VM's NIC. Empty means "assign a default".
+    // Preserved across recovery so the guest keeps its DCops-assigned IP.
+    string mac_address = 7;
 }
 
 message ExecuteVMResponse {
@@ -128,6 +154,30 @@ message StartMigrationRequest {
 }
 
 message StartMigrationResponse {
+    bool success = 1;
+    string error_message = 2;
+}
+
+message ProvisionVolumeRequest {
+    string token = 1;
+    string name = 2;         // volume / ZVOL name
+    int64 size_bytes = 3;
+}
+
+message ProvisionVolumeResponse {
+    bool success = 1;
+    string iscsi_uri = 2;    // iscsi://<portal>/<iqn> for use as a workload image_uri
+    string iqn = 3;
+    string device_path = 4;
+    string error_message = 5;
+}
+
+message DeprovisionVolumeRequest {
+    string token = 1;
+    string name = 2;
+}
+
+message DeprovisionVolumeResponse {
     bool success = 1;
     string error_message = 2;
 }

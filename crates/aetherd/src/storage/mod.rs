@@ -1,4 +1,7 @@
 pub mod iscsi;
+pub mod iscsi_target;
+pub mod node;
+pub mod replication;
 pub mod zfs;
 
 use async_trait::async_trait;

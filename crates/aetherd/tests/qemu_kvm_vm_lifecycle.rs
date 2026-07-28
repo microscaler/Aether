@@ -53,6 +53,7 @@ async fn test_qemu_kvm_vm_lifecycle() -> Result<(), Box<dyn std::error::Error>> 
         disk_image_path: "/path/to/disk.img".to_string(),
         qmp_socket_path,
         host_tap_device: None,
+        cloud_init_iso: None,
     };
 
     let mut hypervisor = QemuHypervisor::new(

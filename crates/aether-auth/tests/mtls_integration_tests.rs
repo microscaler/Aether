@@ -7,7 +7,8 @@ use aether_auth::mtls::{create_client_tls_config, create_server_tls_config, test
 use aether_auth::proto::aether_aggregator_client::AetherAggregatorClient;
 use aether_auth::proto::aether_aggregator_server::{AetherAggregator, AetherAggregatorServer};
 use aether_auth::proto::{
-    HeartbeatRequest, HeartbeatResponse, RegisterNodeRequest, RegisterNodeResponse,
+    HeartbeatRequest, HeartbeatResponse, PlaceWorkloadRequest, PlaceWorkloadResponse,
+    RegisterNodeRequest, RegisterNodeResponse,
 };
 use aether_auth::token::TokenManager;
 
@@ -41,6 +42,15 @@ impl AetherAggregator for MockAggregator {
             .validate_token(&req.token, &req.node_id)
             .map_err(Status::unauthenticated)?;
         Ok(Response::new(HeartbeatResponse { success: true }))
+    }
+
+    async fn place_workload(
+        &self,
+        _request: Request<PlaceWorkloadRequest>,
+    ) -> Result<Response<PlaceWorkloadResponse>, Status> {
+        Err(Status::unimplemented(
+            "place_workload not supported by MockAggregator",
+        ))
     }
 }
 

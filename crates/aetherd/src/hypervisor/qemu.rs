@@ -26,6 +26,11 @@ pub struct QemuConfig {
     pub qmp_socket_path: String,
     /// Name of the host TAP network interface device.
     pub host_tap_device: Option<String>,
+    /// Optional path to a NoCloud/ConfigDrive cloud-init seed ISO. When set, it
+    /// is attached as a read-only CD-ROM so the guest can read its instance
+    /// metadata and user-data at first boot.
+    #[serde(default)]
+    pub cloud_init_iso: Option<String>,
 }
 
 /// Hypervisor implementation managing a single QEMU microVM/VM process.
@@ -56,6 +61,58 @@ impl QemuHypervisor {
 
     fn pid_path(&self) -> String {
         self.log_path.replace(".log", ".pid")
+    }
+
+    /// Builds the QEMU command-line argument vector used to launch the VM.
+    ///
+    /// If `extra_args` is set (tests/mocks) it is returned verbatim; otherwise
+    /// the standard KVM launch line is assembled from `self.config`. Kept pure
+    /// (no I/O) so the exact argument vector can be unit-tested.
+    fn build_launch_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+
+        if self.extra_args.is_empty() {
+            args.push("-enable-kvm".to_string());
+            args.push("-cpu".to_string());
+            args.push("host".to_string());
+            args.push("-m".to_string());
+            args.push(self.config.mem_size_mib.to_string());
+            args.push("-smp".to_string());
+            args.push(self.config.vcpu_count.to_string());
+
+            args.push("-drive".to_string());
+            args.push(format!(
+                "file={},format=raw,media=disk",
+                self.config.disk_image_path
+            ));
+
+            if let Some(ref iso) = self.config.cloud_init_iso {
+                args.push("-drive".to_string());
+                args.push(format!("file={},format=raw,media=cdrom", iso));
+            }
+
+            args.push("-qmp".to_string());
+            args.push(format!(
+                "unix:{},server,nowait",
+                self.config.qmp_socket_path
+            ));
+
+            if let Some(ref tap) = self.config.host_tap_device {
+                args.push("-netdev".to_string());
+                args.push(format!(
+                    "tap,id=net0,ifname={},script=no,downscript=no",
+                    tap
+                ));
+                args.push("-device".to_string());
+                args.push("virtio-net-pci,netdev=net0".to_string());
+            }
+
+            args.push("-nographic".to_string());
+        } else {
+            args = self.extra_args.clone();
+        }
+
+        args
     }
 
     async fn check_pid_alive(&self, pid: u32) -> bool {
@@ -338,43 +395,7 @@ impl QmpClient {
 #[async_trait]
 impl Hypervisor for QemuHypervisor {
     async fn spawn(&self) -> Result<(), String> {
-        let mut args = Vec::new();
-
-        if self.extra_args.is_empty() {
-            args.push("-enable-kvm".to_string());
-            args.push("-cpu".to_string());
-            args.push("host".to_string());
-            args.push("-m".to_string());
-            args.push(self.config.mem_size_mib.to_string());
-            args.push("-smp".to_string());
-            args.push(self.config.vcpu_count.to_string());
-
-            args.push("-drive".to_string());
-            args.push(format!(
-                "file={},format=raw,media=disk",
-                self.config.disk_image_path
-            ));
-
-            args.push("-qmp".to_string());
-            args.push(format!(
-                "unix:{},server,nowait",
-                self.config.qmp_socket_path
-            ));
-
-            if let Some(ref tap) = self.config.host_tap_device {
-                args.push("-netdev".to_string());
-                args.push(format!(
-                    "tap,id=net0,ifname={},script=no,downscript=no",
-                    tap
-                ));
-                args.push("-device".to_string());
-                args.push("virtio-net-pci,netdev=net0".to_string());
-            }
-
-            args.push("-nographic".to_string());
-        } else {
-            args = self.extra_args.clone();
-        }
+        let args = self.build_launch_args();
 
         let log_file = std::fs::OpenOptions::new()
             .create(true)
@@ -494,6 +515,7 @@ mod tests {
             disk_image_path: "/var/lib/aether/db.img".to_string(),
             qmp_socket_path: "/var/run/aether/qmp.sock".to_string(),
             host_tap_device: Some("tap1".to_string()),
+            cloud_init_iso: None,
         }
     }
 
@@ -519,5 +541,93 @@ mod tests {
             hypervisor.pid_path(),
             hypervisor.log_path.replace(".log", ".pid")
         );
+    }
+
+    #[test]
+    fn test_qemu_launch_args_with_tap() {
+        let hypervisor = QemuHypervisor::new(
+            "vm".to_string(),
+            "qemu-system-x86_64".to_string(),
+            "/tmp/qemu.log".to_string(),
+            get_sample_config(),
+        );
+
+        let args = hypervisor.build_launch_args();
+        let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_eq!(
+            args_ref,
+            vec![
+                "-enable-kvm",
+                "-cpu",
+                "host",
+                "-m",
+                "4096",
+                "-smp",
+                "4",
+                "-drive",
+                "file=/var/lib/aether/db.img,format=raw,media=disk",
+                "-qmp",
+                "unix:/var/run/aether/qmp.sock,server,nowait",
+                "-netdev",
+                "tap,id=net0,ifname=tap1,script=no,downscript=no",
+                "-device",
+                "virtio-net-pci,netdev=net0",
+                "-nographic",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_qemu_launch_args_without_tap() {
+        let mut config = get_sample_config();
+        config.host_tap_device = None;
+        let hypervisor = QemuHypervisor::new(
+            "vm".to_string(),
+            "qemu-system-x86_64".to_string(),
+            "/tmp/qemu.log".to_string(),
+            config,
+        );
+
+        let args = hypervisor.build_launch_args();
+        // No -netdev/-device without a TAP; -nographic remains the final arg.
+        assert!(!args.iter().any(|a| a == "-netdev"));
+        assert!(!args.iter().any(|a| a == "-device"));
+        let qmp_pos = args.iter().position(|a| a == "-qmp").unwrap();
+        assert_eq!(
+            args[qmp_pos + 1],
+            "unix:/var/run/aether/qmp.sock,server,nowait"
+        );
+        assert_eq!(args.last().unwrap(), "-nographic");
+    }
+
+    #[test]
+    fn test_qemu_launch_args_uses_extra_args_override() {
+        let mut hypervisor = QemuHypervisor::new(
+            "vm".to_string(),
+            "sleep".to_string(),
+            "/tmp/qemu.log".to_string(),
+            get_sample_config(),
+        );
+        hypervisor.extra_args = vec!["100".to_string()];
+        assert_eq!(hypervisor.build_launch_args(), vec!["100".to_string()]);
+    }
+
+    #[test]
+    fn test_qemu_launch_args_includes_cloud_init_drive() {
+        let mut config = get_sample_config();
+        config.cloud_init_iso = Some("/dev/shm/seed.iso".to_string());
+        let hypervisor = QemuHypervisor::new(
+            "vm".to_string(),
+            "qemu-system-x86_64".to_string(),
+            "/tmp/qemu.log".to_string(),
+            config,
+        );
+
+        let args = hypervisor.build_launch_args();
+        let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
+        // The seed ISO is attached as a read-only CD-ROM alongside the root disk.
+        assert!(args_ref.contains(&"file=/dev/shm/seed.iso,format=raw,media=cdrom"));
+        // Two -drive flags now: the root disk plus the cloud-init seed.
+        assert_eq!(args_ref.iter().filter(|a| **a == "-drive").count(), 2);
     }
 }
