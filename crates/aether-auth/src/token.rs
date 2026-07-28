@@ -6,6 +6,40 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
 
+const DEV_TOKEN_SECRET: &[u8] = b"aether-local-dev-token-secret-change-me";
+
+/// Load the shared HMAC secret used by aggregators and nodes.
+///
+/// Production mTLS deployments must set `AETHER_TOKEN_SECRET_PATH` (preferred)
+/// or `AETHER_TOKEN_SECRET`. The built-in value is available only when
+/// `require_configured` is false for explicit local development.
+pub fn load_runtime_token_secret(require_configured: bool) -> Result<Vec<u8>, String> {
+    let mut secret = match std::env::var("AETHER_TOKEN_SECRET_PATH") {
+        Ok(path) if !path.trim().is_empty() => std::fs::read(&path).map_err(|error| {
+            format!("failed to read AETHER_TOKEN_SECRET_PATH at {path}: {error}")
+        })?,
+        _ => match std::env::var("AETHER_TOKEN_SECRET") {
+            Ok(secret) if !secret.is_empty() => secret.into_bytes(),
+            _ if require_configured => {
+                return Err(
+                    "AETHER_TOKEN_SECRET_PATH or AETHER_TOKEN_SECRET is required".to_string(),
+                );
+            }
+            _ => DEV_TOKEN_SECRET.to_vec(),
+        },
+    };
+    while secret
+        .last()
+        .is_some_and(|byte| matches!(byte, b'\n' | b'\r'))
+    {
+        secret.pop();
+    }
+    if secret.len() < 32 {
+        return Err("Aether token secret must contain at least 32 bytes".to_string());
+    }
+    Ok(secret)
+}
+
 /// Manager responsible for generating, validating, and tracking token lifecycles to prevent replay attacks.
 pub struct TokenManager {
     secret: Vec<u8>,

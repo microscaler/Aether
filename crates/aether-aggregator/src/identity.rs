@@ -339,7 +339,9 @@ mod tests {
         let claim = NetBoxIpClaim::new("Workload_ABC/123", "52:54:00:00:00:01", &test_config());
         let name = claim.resource_name();
         assert_eq!(name, "aether-workload-abc-123");
-        assert!(name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
+        assert!(name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
         // Stable across calls.
         assert_eq!(name, claim.resource_name());
     }
@@ -360,7 +362,10 @@ mod tests {
         assert!(yaml.contains("kind: NetBoxTenant"));
         assert!(yaml.contains("name: \"datacenter-tenant\""));
         // Crucially: no `address:` — DCops/Kea own the IP, Aether only asserts the MAC.
-        assert!(!yaml.contains("\n  address:"), "Aether must not pin an address: {yaml}");
+        assert!(
+            !yaml.contains("\n  address:"),
+            "Aether must not pin an address: {yaml}"
+        );
     }
 
     #[tokio::test]
@@ -384,10 +389,16 @@ mod tests {
     async fn provider_propagates_publish_failure() {
         let provider = DcopsNetworkIdentityProvider::new(
             test_config(),
-            RecordingPublisher { fail: true, ..Default::default() },
+            RecordingPublisher {
+                fail: true,
+                ..Default::default()
+            },
         );
         let err = provider.reserve_mac("w1").await.unwrap_err();
-        assert!(err.contains("publish boom"), "publish failure must fail placement: {err}");
+        assert!(
+            err.contains("publish boom"),
+            "publish failure must fail placement: {err}"
+        );
     }
 
     #[tokio::test]

@@ -16,6 +16,7 @@ use aetherd::storage::replication::{
     ZfsReplicator,
 };
 use aetherd::storage::zfs::MockZvolManager;
+use aetherd::storage::ZvolManager;
 
 /// Clock advanced by the test to mimic the 5-minute replication interval.
 struct StepClock(AtomicU64);

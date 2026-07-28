@@ -3,6 +3,8 @@
 #![deny(clippy::expect_used)]
 #![deny(clippy::panic)]
 
+use async_trait::async_trait;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tonic::Request;
 
@@ -11,6 +13,9 @@ use aether_auth::proto::{BidRequest, ExecuteVmRequest, ListVMsRequest, TeardownV
 use aether_auth::token::TokenManager;
 use aetherd::bidder::Bidder;
 use aetherd::migration::RealMigrationManager;
+use aetherd::runtime::{
+    RuntimeAdapter, RuntimeError, RuntimeObservation, RuntimeRegistry, RuntimeWorkload,
+};
 use aetherd::storage::iscsi::RealIscsiManager;
 use aetherd::telemetry::TelemetryCollector;
 use aetherd::AetherNodeImpl;
@@ -57,6 +62,42 @@ fn setup_test_context() -> SetupResult {
     Ok((TestContext { _temp_dir: dir }, telemetry_collector, bidder))
 }
 
+#[derive(Default)]
+struct MockRuntimeAdapter {
+    ensures: AtomicUsize,
+    gets: AtomicUsize,
+    deletes: AtomicUsize,
+}
+
+#[async_trait]
+impl RuntimeAdapter for MockRuntimeAdapter {
+    async fn ensure(
+        &self,
+        _workload: &RuntimeWorkload,
+    ) -> Result<RuntimeObservation, RuntimeError> {
+        self.ensures.fetch_add(1, Ordering::SeqCst);
+        Ok(RuntimeObservation {
+            state: "RUNNING".to_string(),
+            message: "running".to_string(),
+            ip_address: "10.20.0.10".to_string(),
+            mac_address: "52:54:00:00:00:10".to_string(),
+        })
+    }
+
+    async fn get(&self, _workload_uuid: &str) -> Result<RuntimeObservation, RuntimeError> {
+        self.gets.fetch_add(1, Ordering::SeqCst);
+        Ok(RuntimeObservation {
+            state: "RUNNING".to_string(),
+            ..RuntimeObservation::default()
+        })
+    }
+
+    async fn delete(&self, _workload_uuid: &str) -> Result<bool, RuntimeError> {
+        self.deletes.fetch_add(1, Ordering::SeqCst);
+        Ok(true)
+    }
+}
+
 #[tokio::test]
 async fn test_node_reverse_bid() -> Result<(), Box<dyn std::error::Error>> {
     let token_manager = Arc::new(TokenManager::new(
@@ -74,7 +115,8 @@ async fn test_node_reverse_bid() -> Result<(), Box<dyn std::error::Error>> {
         bidder,
         migration_manager,
         iscsi_manager,
-    );
+    )
+    .with_test_kvm_runtime("sleep");
 
     let res = node
         .request_reverse_bid(Request::new(BidRequest {
@@ -82,6 +124,7 @@ async fn test_node_reverse_bid() -> Result<(), Box<dyn std::error::Error>> {
             cpu_request: 2,
             memory_request_bytes: 1024 * 1024 * 1024,
             disk_request_bytes: 2048,
+            runtime_class: String::new(),
         }))
         .await?;
 
@@ -89,6 +132,89 @@ async fn test_node_reverse_bid() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(inner.node_id, "test-node-1");
     assert!(inner.score > 0);
     assert!(inner.score <= 1000);
+
+    let native = node
+        .request_reverse_bid(Request::new(BidRequest {
+            workload_uuid: "uuid-124".to_string(),
+            cpu_request: 2,
+            memory_request_bytes: 1024 * 1024 * 1024,
+            disk_request_bytes: 2048,
+            runtime_class: "aether-kvm".to_string(),
+        }))
+        .await?
+        .into_inner();
+    assert!(native.score > 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reverse_bid_rejects_unconfigured_runtime_class() -> Result<(), Box<dyn std::error::Error>>
+{
+    let token_manager = Arc::new(TokenManager::new(
+        b"supersecretkeyforauthsupersecretkeyforauth".to_vec(),
+    ));
+    let (_ctx, telemetry_collector, bidder) = setup_test_context()?;
+    let node = AetherNodeImpl::new(
+        "test-node-1".to_string(),
+        "COMPUTE".to_string(),
+        token_manager,
+        telemetry_collector,
+        bidder,
+        Arc::new(RealMigrationManager::new("127.0.0.1".to_string())),
+        Arc::new(RealIscsiManager),
+    );
+
+    let rejected = node
+        .request_reverse_bid(Request::new(BidRequest {
+            workload_uuid: "swarm-1".to_string(),
+            cpu_request: 2,
+            memory_request_bytes: 1024 * 1024 * 1024,
+            disk_request_bytes: 2048,
+            runtime_class: "cylon-far".to_string(),
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(rejected.score, -1);
+
+    let native_rejected = node
+        .request_reverse_bid(Request::new(BidRequest {
+            workload_uuid: "native-1".to_string(),
+            cpu_request: 2,
+            memory_request_bytes: 1024 * 1024 * 1024,
+            disk_request_bytes: 2048,
+            runtime_class: "aether-kvm".to_string(),
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(native_rejected.score, -1);
+
+    let mut registry = RuntimeRegistry::new();
+    registry.register("cylon-far", Arc::new(MockRuntimeAdapter::default()));
+    let (_capable_ctx, capable_telemetry, capable_bidder) = setup_test_context()?;
+    let capable = AetherNodeImpl::new(
+        "test-node-2".to_string(),
+        "COMPUTE".to_string(),
+        Arc::new(TokenManager::new(
+            b"anothersecretkeyforauthanothersecretkey".to_vec(),
+        )),
+        capable_telemetry,
+        capable_bidder,
+        Arc::new(RealMigrationManager::new("127.0.0.1".to_string())),
+        Arc::new(RealIscsiManager),
+    )
+    .with_runtime_registry(Arc::new(registry));
+    let accepted = capable
+        .request_reverse_bid(Request::new(BidRequest {
+            workload_uuid: "swarm-1".to_string(),
+            cpu_request: 2,
+            memory_request_bytes: 1024 * 1024 * 1024,
+            disk_request_bytes: 2048,
+            runtime_class: "cylon-far".to_string(),
+        }))
+        .await?
+        .into_inner();
+    assert!(accepted.score > 0);
+
     Ok(())
 }
 
@@ -109,7 +235,8 @@ async fn test_node_execute_vm_validation() -> Result<(), Box<dyn std::error::Err
         bidder,
         migration_manager,
         iscsi_manager,
-    );
+    )
+    .with_test_kvm_runtime("sleep");
 
     // Generate valid token
     let token = token_manager.generate_token("test-node-1")?;
@@ -124,6 +251,8 @@ async fn test_node_execute_vm_validation() -> Result<(), Box<dyn std::error::Err
             memory_limit_bytes: 1024 * 1024 * 1024,
             image_uri: "docker://test".to_string(),
             mac_address: String::new(),
+            runtime_class: String::new(),
+            runtime_config_json: Vec::new(),
         }))
         .await?;
 
@@ -143,6 +272,8 @@ async fn test_node_execute_vm_validation() -> Result<(), Box<dyn std::error::Err
             memory_limit_bytes: 1024 * 1024 * 1024,
             image_uri: "docker://test".to_string(),
             mac_address: String::new(),
+            runtime_class: String::new(),
+            runtime_config_json: Vec::new(),
         }))
         .await;
 
@@ -155,6 +286,7 @@ async fn test_node_execute_vm_validation() -> Result<(), Box<dyn std::error::Err
         .teardown_vm(Request::new(TeardownVmRequest {
             token: teardown_token,
             workload_uuid: "uuid-123".to_string(),
+            runtime_class: String::new(),
         }))
         .await;
 
@@ -178,7 +310,8 @@ async fn test_node_teardown_vm_validation() -> Result<(), Box<dyn std::error::Er
         bidder,
         migration_manager,
         iscsi_manager,
-    );
+    )
+    .with_test_kvm_runtime("sleep");
 
     // Generate valid token
     let token = token_manager.generate_token("test-node-1")?;
@@ -193,6 +326,8 @@ async fn test_node_teardown_vm_validation() -> Result<(), Box<dyn std::error::Er
             memory_limit_bytes: 1024 * 1024 * 1024,
             image_uri: "docker://test".to_string(),
             mac_address: String::new(),
+            runtime_class: String::new(),
+            runtime_config_json: Vec::new(),
         }))
         .await?;
     assert!(exec_res.into_inner().success);
@@ -203,6 +338,7 @@ async fn test_node_teardown_vm_validation() -> Result<(), Box<dyn std::error::Er
         .teardown_vm(Request::new(TeardownVmRequest {
             token: teardown_token,
             workload_uuid: "uuid-123".to_string(),
+            runtime_class: String::new(),
         }))
         .await?;
 
@@ -217,6 +353,7 @@ async fn test_node_teardown_vm_validation() -> Result<(), Box<dyn std::error::Er
         .teardown_vm(Request::new(TeardownVmRequest {
             token: bad_token,
             workload_uuid: "uuid-123".to_string(),
+            runtime_class: String::new(),
         }))
         .await;
 
@@ -242,7 +379,8 @@ async fn test_node_list_vms() -> Result<(), Box<dyn std::error::Error>> {
         bidder,
         migration_manager,
         iscsi_manager,
-    );
+    )
+    .with_test_kvm_runtime("sleep");
 
     let token = token_manager.generate_token("test-node-1")?;
 
@@ -259,6 +397,8 @@ async fn test_node_list_vms() -> Result<(), Box<dyn std::error::Error>> {
             memory_limit_bytes: 1024 * 1024 * 1024,
             image_uri: "docker://test".to_string(),
             mac_address: String::new(),
+            runtime_class: String::new(),
+            runtime_config_json: Vec::new(),
         }))
         .await?;
 
@@ -271,8 +411,76 @@ async fn test_node_list_vms() -> Result<(), Box<dyn std::error::Error>> {
         .teardown_vm(Request::new(TeardownVmRequest {
             token: teardown_token,
             workload_uuid: "uuid-123".to_string(),
+            runtime_class: String::new(),
         }))
         .await;
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_adapter_is_idempotent_and_restart_safe_for_delete(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let token_manager = Arc::new(TokenManager::new(
+        b"supersecretkeyforauthsupersecretkeyforauth".to_vec(),
+    ));
+    let (_first_context, first_telemetry, first_bidder) = setup_test_context()?;
+    let adapter = Arc::new(MockRuntimeAdapter::default());
+    let mut registry = RuntimeRegistry::new();
+    registry.register("cylon-far", adapter.clone());
+    let registry = Arc::new(registry);
+    let node = AetherNodeImpl::new(
+        "test-node-1".to_string(),
+        "COMPUTE".to_string(),
+        token_manager.clone(),
+        first_telemetry,
+        first_bidder,
+        Arc::new(RealMigrationManager::new("127.0.0.1".to_string())),
+        Arc::new(RealIscsiManager),
+    )
+    .with_runtime_registry(Arc::clone(&registry));
+    let token = token_manager.generate_token("test-node-1")?;
+    let request = ExecuteVmRequest {
+        token: token.clone(),
+        workload_uuid: "swarm-1".to_string(),
+        name: "swarm-1".to_string(),
+        cpu_limit: 2,
+        memory_limit_bytes: 1024 * 1024 * 1024,
+        image_uri: "ghcr.io/microscaler/cylon-rootfs-ubuntu:latest".to_string(),
+        mac_address: String::new(),
+        runtime_class: "cylon-far".to_string(),
+        runtime_config_json: Vec::new(),
+    };
+
+    node.execute_vm(Request::new(request.clone())).await?;
+    let mut repeated = request;
+    repeated.token = token_manager.generate_token("test-node-1")?;
+    node.execute_vm(Request::new(repeated)).await?;
+    assert_eq!(adapter.ensures.load(Ordering::SeqCst), 1);
+
+    // A fresh daemon has no adapter_vms cache. The runtime class carried by
+    // TeardownVM still routes the operation to the subordinate runtime.
+    let (_restarted_context, restarted_telemetry, restarted_bidder) = setup_test_context()?;
+    let restarted = AetherNodeImpl::new(
+        "test-node-1".to_string(),
+        "COMPUTE".to_string(),
+        token_manager,
+        restarted_telemetry,
+        restarted_bidder,
+        Arc::new(RealMigrationManager::new("127.0.0.1".to_string())),
+        Arc::new(RealIscsiManager),
+    )
+    .with_runtime_registry(registry);
+    let teardown_token = restarted.token_manager.generate_token("test-node-1")?;
+    let response = restarted
+        .teardown_vm(Request::new(TeardownVmRequest {
+            token: teardown_token,
+            workload_uuid: "swarm-1".to_string(),
+            runtime_class: "cylon-far".to_string(),
+        }))
+        .await?;
+
+    assert!(response.into_inner().success);
+    assert_eq!(adapter.deletes.load(Ordering::SeqCst), 1);
     Ok(())
 }

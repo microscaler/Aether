@@ -6,6 +6,9 @@ service AetherAggregator {
     rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
     rpc SendHeartbeat(HeartbeatRequest) returns (HeartbeatResponse);
     rpc PlaceWorkload(PlaceWorkloadRequest) returns (PlaceWorkloadResponse);
+    rpc EnsureWorkload(EnsureWorkloadRequest) returns (WorkloadStatus);
+    rpc GetWorkload(GetWorkloadRequest) returns (WorkloadStatus);
+    rpc DeleteWorkload(DeleteWorkloadRequest) returns (DeleteWorkloadResponse);
 }
 
 service AetherNode {
@@ -59,11 +62,61 @@ message PlaceWorkloadResponse {
     string error_message = 4;
 }
 
+enum WorkloadPhase {
+    WORKLOAD_PHASE_UNSPECIFIED = 0;
+    WORKLOAD_PHASE_PENDING = 1;
+    WORKLOAD_PHASE_BIDDING = 2;
+    WORKLOAD_PHASE_PROVISIONING = 3;
+    WORKLOAD_PHASE_RUNNING = 4;
+    WORKLOAD_PHASE_FAILED = 5;
+    WORKLOAD_PHASE_TERMINATING = 6;
+}
+
+// Stable northbound workload intent. Physical placement is deliberately absent.
+message EnsureWorkloadRequest {
+    string workload_uuid = 1;
+    string name = 2;
+    int32 cpu_limit = 3;
+    int64 memory_limit_bytes = 4;
+    int64 disk_limit_bytes = 5;
+    string image_uri = 6;
+    string runtime_class = 7;
+    bytes runtime_config_json = 8;
+    repeated string excluded_node_ids = 9;
+    string anti_affinity_group = 10;
+    map<string, string> labels = 11;
+}
+
+message GetWorkloadRequest {
+    string workload_uuid = 1;
+}
+
+message DeleteWorkloadRequest {
+    string workload_uuid = 1;
+}
+
+message DeleteWorkloadResponse {
+    bool deleted = 1;
+}
+
+message WorkloadStatus {
+    string workload_uuid = 1;
+    WorkloadPhase phase = 2;
+    string provider_id = 3;
+    string active_node_id = 4;
+    string message = 5;
+    string ip_address = 6;
+    string mac_address = 7;
+}
+
 message BidRequest {
     string workload_uuid = 1;
     int32 cpu_request = 2;
     int64 memory_request_bytes = 3;
     int64 disk_request_bytes = 4;
+    // Optional node-local adapter required by this workload. Nodes that do not
+    // expose the exact class must reject the bid so they cannot win placement.
+    string runtime_class = 5;
 }
 
 message BidResponse {
@@ -81,6 +134,10 @@ message ExecuteVMRequest {
     // Stable MAC address for the VM's NIC. Empty means "assign a default".
     // Preserved across recovery so the guest keeps its DCops-assigned IP.
     string mac_address = 7;
+    // Optional node-local runtime adapter. Empty preserves the native Aether path.
+    string runtime_class = 8;
+    // Runtime-specific configuration. Adapters must reject secret-bearing fields.
+    bytes runtime_config_json = 9;
 }
 
 message ExecuteVMResponse {
@@ -93,6 +150,8 @@ message ExecuteVMResponse {
 message TeardownVMRequest {
     string token = 1;
     string workload_uuid = 2;
+    // Restores adapter routing after an aetherd restart; empty is native Aether.
+    string runtime_class = 3;
 }
 
 message TeardownVMResponse {
@@ -181,4 +240,3 @@ message DeprovisionVolumeResponse {
     bool success = 1;
     string error_message = 2;
 }
-

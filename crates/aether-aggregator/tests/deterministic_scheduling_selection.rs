@@ -167,7 +167,13 @@ async fn test_deterministic_scheduling_selection() -> Result<(), Box<dyn std::er
     // node's mTLS handshake can occasionally exceed the 250ms convergence window
     // and drop a bid, so re-run the (idempotent) auction until all three answer.
     let mut bids = scheduler
-        .broadcast_bid(4, 4096, 8192, "workload-uuid-tie".to_string())
+        .broadcast_bid(
+            4,
+            4096,
+            8192,
+            "workload-uuid-tie".to_string(),
+            String::new(),
+        )
         .await;
     for _ in 0..10 {
         if bids.len() == 3 {
@@ -175,7 +181,13 @@ async fn test_deterministic_scheduling_selection() -> Result<(), Box<dyn std::er
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
         bids = scheduler
-            .broadcast_bid(4, 4096, 8192, "workload-uuid-tie".to_string())
+            .broadcast_bid(
+                4,
+                4096,
+                8192,
+                "workload-uuid-tie".to_string(),
+                String::new(),
+            )
             .await;
     }
 

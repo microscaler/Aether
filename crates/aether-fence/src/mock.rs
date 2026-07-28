@@ -34,12 +34,18 @@ impl Default for MockChassisManager {
 #[async_trait]
 impl ChassisManager for MockChassisManager {
     async fn power_off(&self, slot: u8) -> Result<(), FencingError> {
-        self.states.lock().await.insert(slot, PowerStatus::PoweredOff);
+        self.states
+            .lock()
+            .await
+            .insert(slot, PowerStatus::PoweredOff);
         Ok(())
     }
 
     async fn power_on(&self, slot: u8) -> Result<(), FencingError> {
-        self.states.lock().await.insert(slot, PowerStatus::PoweredOn);
+        self.states
+            .lock()
+            .await
+            .insert(slot, PowerStatus::PoweredOn);
         Ok(())
     }
 
@@ -70,7 +76,10 @@ mod tests {
         let m = MockChassisManager::new();
 
         m.power_off(2).await.unwrap();
-        assert_eq!(m.get_power_status(2).await.unwrap(), PowerStatus::PoweredOff);
+        assert_eq!(
+            m.get_power_status(2).await.unwrap(),
+            PowerStatus::PoweredOff
+        );
 
         m.power_on(2).await.unwrap();
         assert_eq!(m.get_power_status(2).await.unwrap(), PowerStatus::PoweredOn);
@@ -82,7 +91,10 @@ mod tests {
         m.power_off(1).await.unwrap();
         m.power_on(2).await.unwrap();
 
-        assert_eq!(m.get_power_status(1).await.unwrap(), PowerStatus::PoweredOff);
+        assert_eq!(
+            m.get_power_status(1).await.unwrap(),
+            PowerStatus::PoweredOff
+        );
         assert_eq!(m.get_power_status(2).await.unwrap(), PowerStatus::PoweredOn);
         assert_eq!(m.get_power_status(3).await.unwrap(), PowerStatus::Unknown);
     }

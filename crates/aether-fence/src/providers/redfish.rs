@@ -143,7 +143,10 @@ mod tests {
 
     #[test]
     fn power_state_parsing_maps_known_and_unknown() {
-        assert_eq!(RedfishClient::parse_power_state("On"), PowerStatus::PoweredOn);
+        assert_eq!(
+            RedfishClient::parse_power_state("On"),
+            PowerStatus::PoweredOn
+        );
         assert_eq!(
             RedfishClient::parse_power_state("Off"),
             PowerStatus::PoweredOff

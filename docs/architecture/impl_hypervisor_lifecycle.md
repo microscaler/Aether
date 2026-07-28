@@ -1,8 +1,8 @@
 # Hypervisor & VM Boot Lifecycle — Implementation Reference
 
-> **Scope.** The dual-hypervisor engine inside `aetherd`: the common `Hypervisor`
-> trait, the Firecracker and QEMU drivers, the QMP client, NoCloud Cloud-Init ISO
-> generation, the VSOCK channel, and the end-to-end VM lifecycle behind
+> **Scope.** The native QEMU/KVM engine inside `aetherd`: the common `Hypervisor`
+> trait, OCI image materialization, the QEMU driver, the QMP client, NoCloud
+> Cloud-Init generation, and the end-to-end VM lifecycle behind
 > `ExecuteVM` / `TeardownVM` / `ListVMs`. Grounded in source with `file:line`
 > references. Conceptual overview in [ARCHITECTURE.md](../../ARCHITECTURE.md) §1.
 
@@ -33,15 +33,19 @@ Drivers are stored type-erased as `Box<dyn Hypervisor>` inside `ActiveVm`
 
 ### Backend selection
 
-Selection is **not** driven by a CRD "profile" field today — it is a simple
-threshold on the requested vCPU count (`lib.rs:132`):
+`runtime_class = "aether-kvm"` explicitly selects the native QEMU/KVM path.
+The empty runtime class remains a compatibility alias for older direct callers.
+Other non-empty runtime classes must be present in the subordinate adapter
+registry or the node returns a negative bid. CPU count never selects a
+hypervisor:
 
 ```rust
-if req.cpu_limit < 4 { /* Firecracker microVM */ } else { /* QEMU-KVM full VM */ }
+if is_native_kvm_runtime(&req.runtime_class) { /* QEMU-KVM */ }
+else { /* explicitly configured subordinate adapter */ }
 ```
 
-This approximates the Compute-pool / Infra-pool split but is decided per request,
-not per blade role.
+The Firecracker driver remains in-tree for compatibility experiments, but the
+primary lifecycle does not instantiate it.
 
 ---
 
@@ -93,8 +97,9 @@ remove PID file. `query_status` (`:254-283`) probes liveness with `kill(pid, Non
 `crates/aetherd/src/hypervisor/qemu.rs`.
 
 ```rust
-struct QemuConfig { vcpu_count, mem_size_mib, disk_image_path, qmp_socket_path,
-                    host_tap_device: Option<String> }   // :17-29
+struct QemuConfig { vcpu_count, mem_size_mib, disk_image_path, disk_format,
+                    qmp_socket_path, host_tap_device, cloud_init_iso,
+                    kernel_image_path, initrd_image_path, kernel_args }
 ```
 
 ### Command-line assembly (`spawn`, `:340-408`)
@@ -103,7 +108,11 @@ The driver compiles this argument vector:
 
 ```
 -enable-kvm  -cpu host  -m <mem_mib>  -smp <vcpus>
--drive file=<disk_image_path>,format=raw,media=disk
+-drive file=<disk_image_path>,format=<raw|qcow2>,if=virtio,media=disk
+# Docker-built bundle only:
+-kernel <vmlinuz> -initrd <initrd.img> -append 'root=/dev/vda ...'
+# Per-instance metadata:
+-drive file=<seed.iso>,format=raw,media=cdrom,readonly=on
 -qmp unix:<qmp_socket_path>,server,nowait
 # if host_tap_device is Some(tap):
 -netdev tap,id=net0,ifname=<tap>,script=no,downscript=no
@@ -111,7 +120,8 @@ The driver compiles this argument vector:
 -nographic
 ```
 
-The VM boots from the raw disk image; no kernel/boot-args are passed. PID is
+Legacy raw/iSCSI images may boot through their own bootloader. Docker-built OCI
+bundles use the matching extracted kernel and initramfs for direct boot. PID is
 written to `log_path` with `.log`→`.pid`.
 
 ### QMP client
@@ -149,17 +159,15 @@ struct CloudInitIso    { _temp_dir: TempDir, iso_path: PathBuf }
   dir (macOS dev). The `TempDir` is dropped with the handle, cleaning RAM.
 - Writes exactly two files into `input/`: `user-data` (verbatim) and `meta-data`
   (`instance-id: …\nlocal-hostname: …\n`). **No `network-config` file is written.**
-- Builds the ISO with **`xorriso`** (`-as mkisofs -R -V config-2 -o seed.iso input/`)
-  or **`mkisofs`** as fallback; volume label is `config-2` in both. (`genisoimage`
+- Builds the ISO with **`xorriso`** (`-as mkisofs -R -V cidata -o seed.iso input/`)
+  or **`mkisofs`** as fallback; the NoCloud volume label is `cidata`. (`genisoimage`
   is not used.)
 - **Mock path**: if neither tool is present, it writes the bytes
   `mock_iso_content` — a dev stub, not a real ISO.
 
-> **Implementation reality / gap.** The ISO is built and its handle is retained in
-> `ActiveVm._iso`, but in `execute_vm` the ISO is **not attached as a drive** to
-> either hypervisor — `_iso_path` is computed and then unused (`lib.rs:129`). So
-> Cloud-Init generation works and is tested, but the seed drive is not yet wired
-> into the boot. This is the single most important lifecycle gap to close.
+The ISO is attached read-only to QEMU and its `TempDir` handle is retained in
+`ActiveVm` for the lifetime of the VM. Guest software composition does not
+belong in this payload; it is built into the OCI KVM image.
 
 ---
 
@@ -181,22 +189,19 @@ raw byte stream.
 VMs are tracked in-memory:
 `AetherNodeImpl.active_vms: Arc<Mutex<HashMap<String, ActiveVm>>>` keyed by
 `workload_uuid` (`lib.rs:57`), where
-`ActiveVm { details: VmDetails, hypervisor: Box<dyn Hypervisor>, iscsi_iqn: Option<String>, _iso: CloudInitIso }`.
+`ActiveVm { details, hypervisor, iscsi_iqn, owned_disk_path, _iso }`.
 
 ### `execute_vm` (`lib.rs:110-275`)
 
 1. Validate the attestation token → `Status::unauthenticated` on failure.
-2. Build the Cloud-Init ISO in `/dev/shm` (fixed `user_data = "#cloud-config\n"`).
-3. Select backend by `cpu_limit < 4`.
-4. **Firecracker branch** — hardcoded kernel `/var/lib/aether/vmlinux`, boot args
-   `console=ttyS0 reboot=k panic=1 pci=off`, single root drive from `image_uri`,
-   `mem_size_mib = memory_limit_bytes / 1MiB`, `smt=false`, no NIC. Binary is
-   `/usr/bin/firecracker` if present, else `sleep 1000` (dev fallback).
-5. **QEMU branch** — if `image_uri` starts with `iscsi://`, parse `portal/iqn` and
-   `login_target` first; QMP socket at `$TMP/qmp-<uuid>.sock`; binary
-   `/usr/bin/qemu-system-x86_64` or `sleep` fallback.
-6. `hypervisor.spawn()` → `Status::internal` on error.
-7. If `get_qmp_socket_path()` is `Some`, register the VM with the migration manager.
+2. Validate resource sizes and the workload UUID before using it in host paths.
+3. Build the NoCloud `cidata` ISO in `/dev/shm`.
+4. For `oci://`, stream and digest-verify the four-file image bundle, cache it by
+   manifest digest, and create a per-workload qcow2 overlay. Local raw/qcow2 and
+   `iscsi://portal/iqn` remain compatibility sources.
+5. Build the QEMU command with direct kernel/initramfs boot for OCI bundles.
+6. `hypervisor.spawn()` → rollback overlay/iSCSI and return `Status::internal` on error.
+7. Register the QMP socket with the migration manager.
 8. Build `VmDetails` (currently **hardcoded** `state="RUNNING"`,
    `ip="192.168.1.100"`, `mac="52:54:00:12:34:56"`), insert into `active_vms`,
    return success.
@@ -204,7 +209,7 @@ VMs are tracked in-memory:
 ### `teardown_vm` (`:277-311`)
 
 Validate token → remove from map → `hypervisor.stop()` → unregister migration →
-iSCSI logout if applicable. Unknown UUID → `Status::not_found`.
+iSCSI logout or owned-overlay removal. Unknown UUID → `Status::not_found`.
 
 ### `list_v_ms` (`:313-326`)
 
@@ -212,7 +217,7 @@ Iterate the map, call `query_status()` on each hypervisor, **update
 `details.state` live** from the result, and return the collected `VmDetails`.
 
 ```
- ExecuteVM ──► build ISO (/dev/shm) ──► select backend (cpu<4?) ──► spawn ──►
+ ExecuteVM ──► resolve OCI/disk ──► build cidata ISO ──► QEMU/KVM spawn ──►
               register w/ migration mgr (if QMP) ──► ACTIVE
  ListVMs   ──► query_status() per VM ──► refresh state
  TeardownVM ─► stop() ──► iSCSI logout ──► unregister ──► removed
@@ -226,7 +231,8 @@ Iterate the map, call `query_status()` on each hypervisor, **update
 | :--- | :--- |
 | Firecracker arg/PID lifecycle | **Tested** — 6 unit tests + `tests/firecracker_vm_boot_lifecycle.rs` (mock via `sleep`, asserts spawn < 100 ms against the mock). |
 | QEMU driver | Config test only; the assembled arg vector and the QMP command methods are **not** unit-asserted. Integration `tests/qemu_kvm_vm_lifecycle.rs` runs against a **mock QMP listener**, not real QEMU. |
-| Cloud-Init ISO | **Tested** — ~11 tests incl. tmpfs behavior and `config-2` volume label; but the ISO is not mounted into the VM (see §4). |
+| OCI KVM image contract | **Unit-tested** — schema/path validation, digest cache naming, fixed-file layer extraction, overlay lifecycle, and exact QEMU args. Real registry/boot smoke remains a production gate. |
+| Cloud-Init ISO | **Tested** — tmpfs behavior and `cidata` volume label; attached read-only to QEMU. |
 | VSOCK | **Tested** — handshake success/failure + mTLS round-trip, plus `tests/vsock_stream_performance.rs` (≥100 MB/s over 5 MB). |
 | gRPC handlers | **Tested** — `tests/node_tests.rs` runs execute → list → teardown with token-tamper rejection paths. |
 | Real boot / memory-overhead / networking | **Not** verified — process mocks use `sleep`; IP/MAC/kernel path are hardcoded; no IPAM. |

@@ -13,6 +13,7 @@ pub mod registry;
 pub mod scheduler;
 pub mod storage;
 pub mod tie_breaker;
+pub mod workload;
 
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -20,12 +21,14 @@ use tonic::{Request, Response, Status};
 
 use aether_auth::proto::aether_aggregator_server::AetherAggregator;
 use aether_auth::proto::{
+    DeleteWorkloadRequest, DeleteWorkloadResponse, EnsureWorkloadRequest, GetWorkloadRequest,
     HeartbeatRequest, HeartbeatResponse, PlaceWorkloadRequest, PlaceWorkloadResponse,
-    RegisterNodeRequest, RegisterNodeResponse,
+    RegisterNodeRequest, RegisterNodeResponse, WorkloadStatus,
 };
 use aether_auth::token::TokenManager;
 use recovery::{PlacementService, WorkloadSpec};
 use registry::NodeRegistry;
+use workload::WorkloadController;
 
 /// gRPC service implementation for Aether Aggregator.
 pub struct AetherAggregatorImpl {
@@ -34,6 +37,8 @@ pub struct AetherAggregatorImpl {
     /// Placement backend. When `None`, the `PlaceWorkload` RPC reports
     /// `Unimplemented`; set it via [`AetherAggregatorImpl::with_placement`].
     pub placement: Option<Arc<PlacementService>>,
+    /// Durable northbound workload controller.
+    pub workloads: Option<Arc<WorkloadController>>,
 }
 
 impl AetherAggregatorImpl {
@@ -44,6 +49,7 @@ impl AetherAggregatorImpl {
             registry,
             token_manager,
             placement: None,
+            workloads: None,
         }
     }
 
@@ -52,6 +58,19 @@ impl AetherAggregatorImpl {
     pub fn with_placement(mut self, placement: Arc<PlacementService>) -> Self {
         self.placement = Some(placement);
         self
+    }
+
+    /// Attach the durable northbound workload controller.
+    #[must_use]
+    pub fn with_workloads(mut self, workloads: Arc<WorkloadController>) -> Self {
+        self.workloads = Some(workloads);
+        self
+    }
+
+    fn workload_controller(&self) -> Result<&Arc<WorkloadController>, Status> {
+        self.workloads
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("workload controller not configured"))
     }
 }
 
@@ -113,6 +132,11 @@ impl AetherAggregator for AetherAggregatorImpl {
             memory_request_bytes: req.memory_request_bytes,
             disk_request_bytes: req.disk_request_bytes,
             image_uri: req.image_uri,
+            runtime_class: String::new(),
+            runtime_config_json: Vec::new(),
+            excluded_node_ids: Vec::new(),
+            anti_affinity_group: String::new(),
+            labels: std::collections::HashMap::new(),
         };
 
         match placement.place(spec).await {
@@ -129,5 +153,38 @@ impl AetherAggregator for AetherAggregatorImpl {
                 error_message: e,
             })),
         }
+    }
+
+    async fn ensure_workload(
+        &self,
+        request: Request<EnsureWorkloadRequest>,
+    ) -> Result<Response<WorkloadStatus>, Status> {
+        let status = self
+            .workload_controller()?
+            .ensure(request.into_inner())
+            .await?;
+        Ok(Response::new(status))
+    }
+
+    async fn get_workload(
+        &self,
+        request: Request<GetWorkloadRequest>,
+    ) -> Result<Response<WorkloadStatus>, Status> {
+        let status = self
+            .workload_controller()?
+            .get(&request.into_inner().workload_uuid)
+            .await?;
+        Ok(Response::new(status))
+    }
+
+    async fn delete_workload(
+        &self,
+        request: Request<DeleteWorkloadRequest>,
+    ) -> Result<Response<DeleteWorkloadResponse>, Status> {
+        let deleted = self
+            .workload_controller()?
+            .delete(&request.into_inner().workload_uuid)
+            .await?;
+        Ok(Response::new(DeleteWorkloadResponse { deleted }))
     }
 }

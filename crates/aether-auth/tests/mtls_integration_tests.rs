@@ -7,8 +7,9 @@ use aether_auth::mtls::{create_client_tls_config, create_server_tls_config, test
 use aether_auth::proto::aether_aggregator_client::AetherAggregatorClient;
 use aether_auth::proto::aether_aggregator_server::{AetherAggregator, AetherAggregatorServer};
 use aether_auth::proto::{
+    DeleteWorkloadRequest, DeleteWorkloadResponse, EnsureWorkloadRequest, GetWorkloadRequest,
     HeartbeatRequest, HeartbeatResponse, PlaceWorkloadRequest, PlaceWorkloadResponse,
-    RegisterNodeRequest, RegisterNodeResponse,
+    RegisterNodeRequest, RegisterNodeResponse, WorkloadStatus,
 };
 use aether_auth::token::TokenManager;
 
@@ -51,6 +52,27 @@ impl AetherAggregator for MockAggregator {
         Err(Status::unimplemented(
             "place_workload not supported by MockAggregator",
         ))
+    }
+
+    async fn ensure_workload(
+        &self,
+        _request: Request<EnsureWorkloadRequest>,
+    ) -> Result<Response<WorkloadStatus>, Status> {
+        Err(Status::unimplemented("mock northbound workload API"))
+    }
+
+    async fn get_workload(
+        &self,
+        _request: Request<GetWorkloadRequest>,
+    ) -> Result<Response<WorkloadStatus>, Status> {
+        Err(Status::unimplemented("mock northbound workload API"))
+    }
+
+    async fn delete_workload(
+        &self,
+        _request: Request<DeleteWorkloadRequest>,
+    ) -> Result<Response<DeleteWorkloadResponse>, Status> {
+        Err(Status::unimplemented("mock northbound workload API"))
     }
 }
 

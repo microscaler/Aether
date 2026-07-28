@@ -13,6 +13,28 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
+/// On-disk format passed explicitly to QEMU.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum QemuDiskFormat {
+    /// Flat raw block image.
+    #[default]
+    Raw,
+    /// QEMU copy-on-write image.
+    Qcow2,
+}
+
+impl QemuDiskFormat {
+    /// QEMU command-line spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Qcow2 => "qcow2",
+        }
+    }
+}
+
 /// Configuration for the QEMU-KVM virtual machine hardware and devices.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct QemuConfig {
@@ -22,6 +44,9 @@ pub struct QemuConfig {
     pub mem_size_mib: u32,
     /// Path to the backing disk image on the host.
     pub disk_image_path: String,
+    /// Explicit root-disk format.
+    #[serde(default)]
+    pub disk_format: QemuDiskFormat,
     /// Path to the QMP Unix socket on the host.
     pub qmp_socket_path: String,
     /// Name of the host TAP network interface device.
@@ -31,6 +56,15 @@ pub struct QemuConfig {
     /// metadata and user-data at first boot.
     #[serde(default)]
     pub cloud_init_iso: Option<String>,
+    /// Optional Linux kernel for direct boot of a container-built rootfs.
+    #[serde(default)]
+    pub kernel_image_path: Option<String>,
+    /// Optional initramfs paired with `kernel_image_path`.
+    #[serde(default)]
+    pub initrd_image_path: Option<String>,
+    /// Kernel command line for direct boot.
+    #[serde(default)]
+    pub kernel_args: Option<String>,
 }
 
 /// Hypervisor implementation managing a single QEMU microVM/VM process.
@@ -82,13 +116,27 @@ impl QemuHypervisor {
 
             args.push("-drive".to_string());
             args.push(format!(
-                "file={},format=raw,media=disk",
-                self.config.disk_image_path
+                "file={},format={},if=virtio,media=disk",
+                self.config.disk_image_path,
+                self.config.disk_format.as_str()
             ));
 
             if let Some(ref iso) = self.config.cloud_init_iso {
                 args.push("-drive".to_string());
-                args.push(format!("file={},format=raw,media=cdrom", iso));
+                args.push(format!("file={},format=raw,media=cdrom,readonly=on", iso));
+            }
+
+            if let Some(ref kernel) = self.config.kernel_image_path {
+                args.push("-kernel".to_string());
+                args.push(kernel.clone());
+                if let Some(ref initrd) = self.config.initrd_image_path {
+                    args.push("-initrd".to_string());
+                    args.push(initrd.clone());
+                }
+                if let Some(ref kernel_args) = self.config.kernel_args {
+                    args.push("-append".to_string());
+                    args.push(kernel_args.clone());
+                }
             }
 
             args.push("-qmp".to_string());
@@ -513,9 +561,13 @@ mod tests {
             vcpu_count: 4,
             mem_size_mib: 4096,
             disk_image_path: "/var/lib/aether/db.img".to_string(),
+            disk_format: QemuDiskFormat::Raw,
             qmp_socket_path: "/var/run/aether/qmp.sock".to_string(),
             host_tap_device: Some("tap1".to_string()),
             cloud_init_iso: None,
+            kernel_image_path: None,
+            initrd_image_path: None,
+            kernel_args: None,
         }
     }
 
@@ -565,7 +617,7 @@ mod tests {
                 "-smp",
                 "4",
                 "-drive",
-                "file=/var/lib/aether/db.img,format=raw,media=disk",
+                "file=/var/lib/aether/db.img,format=raw,if=virtio,media=disk",
                 "-qmp",
                 "unix:/var/run/aether/qmp.sock,server,nowait",
                 "-netdev",
@@ -626,8 +678,39 @@ mod tests {
         let args = hypervisor.build_launch_args();
         let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
         // The seed ISO is attached as a read-only CD-ROM alongside the root disk.
-        assert!(args_ref.contains(&"file=/dev/shm/seed.iso,format=raw,media=cdrom"));
+        assert!(args_ref.contains(&"file=/dev/shm/seed.iso,format=raw,media=cdrom,readonly=on"));
         // Two -drive flags now: the root disk plus the cloud-init seed.
         assert_eq!(args_ref.iter().filter(|a| **a == "-drive").count(), 2);
+    }
+
+    #[test]
+    fn test_qemu_launch_args_supports_docker_built_direct_boot_bundle() {
+        let mut config = get_sample_config();
+        config.disk_image_path = "/var/lib/aether/workloads/w1/rootfs.qcow2".to_string();
+        config.disk_format = QemuDiskFormat::Qcow2;
+        config.kernel_image_path = Some("/var/lib/aether/images/vmlinuz".to_string());
+        config.initrd_image_path = Some("/var/lib/aether/images/initrd.img".to_string());
+        config.kernel_args = Some("root=/dev/vda rw console=ttyS0".to_string());
+        let hypervisor = QemuHypervisor::new(
+            "vm".to_string(),
+            "qemu-system-x86_64".to_string(),
+            "/tmp/qemu.log".to_string(),
+            config,
+        );
+
+        let args = hypervisor.build_launch_args();
+        assert!(args.iter().any(|argument| {
+            argument
+                == "file=/var/lib/aether/workloads/w1/rootfs.qcow2,format=qcow2,if=virtio,media=disk"
+        }));
+        assert!(args
+            .windows(2)
+            .any(|pair| { pair == ["-kernel", "/var/lib/aether/images/vmlinuz"] }));
+        assert!(args
+            .windows(2)
+            .any(|pair| { pair == ["-initrd", "/var/lib/aether/images/initrd.img"] }));
+        assert!(args
+            .windows(2)
+            .any(|pair| { pair == ["-append", "root=/dev/vda rw console=ttyS0"] }));
     }
 }

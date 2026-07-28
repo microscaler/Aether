@@ -89,7 +89,9 @@ async fn convergence_disable_sets_auto_converge_false() -> TestResult {
     let (path, listener) = bind_socket(&dir, "c.sock")?;
     let server = tokio::spawn(mock_qmp_server(listener, vec![CAPS_OK]));
 
-    ConvergenceManager::new(path).disable_auto_converge().await?;
+    ConvergenceManager::new(path)
+        .disable_auto_converge()
+        .await?;
 
     let cmds = server.await?;
     let cmd = cmds.first().ok_or("no command captured")?;
@@ -115,9 +117,21 @@ async fn block_prepare_destination_starts_then_adds_nbd() -> TestResult {
 
     let cmds = server.await?;
     assert_eq!(cmds.len(), 2, "expected two QMP calls, got {}", cmds.len());
-    assert!(cmds[0].contains("nbd-server-start"), "cmd0 was: {}", cmds[0]);
-    assert!(cmds[0].contains("\"host\":\"10.0.0.9\""), "cmd0 was: {}", cmds[0]);
-    assert!(cmds[0].contains("\"port\":\"10809\""), "cmd0 was: {}", cmds[0]);
+    assert!(
+        cmds[0].contains("nbd-server-start"),
+        "cmd0 was: {}",
+        cmds[0]
+    );
+    assert!(
+        cmds[0].contains("\"host\":\"10.0.0.9\""),
+        "cmd0 was: {}",
+        cmds[0]
+    );
+    assert!(
+        cmds[0].contains("\"port\":\"10809\""),
+        "cmd0 was: {}",
+        cmds[0]
+    );
     assert!(cmds[1].contains("nbd-server-add"), "cmd1 was: {}", cmds[1]);
     assert!(cmds[1].contains("drive-root"), "cmd1 was: {}", cmds[1]);
     Ok(())
@@ -228,7 +242,10 @@ async fn memory_wait_for_completion_errors_when_failed() -> TestResult {
     ));
 
     let result = MemoryMigrator::new(path).wait_for_completion().await;
-    assert!(result.is_err(), "expected failed migration to surface as Err");
+    assert!(
+        result.is_err(),
+        "expected failed migration to surface as Err"
+    );
     let _ = server.await;
     Ok(())
 }

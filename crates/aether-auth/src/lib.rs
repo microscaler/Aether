@@ -26,3 +26,12 @@ pub mod proto {
 pub mod csi {
     tonic::include_proto!("csi.v1");
 }
+
+/// Generated contract for the node-local Cylon FAR runtime adapter.
+#[allow(clippy::unwrap_used)]
+#[allow(clippy::expect_used)]
+#[allow(clippy::panic)]
+#[allow(clippy::all)]
+pub mod cylon_proto {
+    tonic::include_proto!("cylon.api.v1alpha1");
+}

@@ -174,7 +174,13 @@ async fn test_auction_convergence_timing() -> Result<(), Box<dyn std::error::Err
     // Run the bid broadcast
     let start_time = std::time::Instant::now();
     let bids = scheduler
-        .broadcast_bid(4, 4096, 8192, "workload-uuid-abc".to_string())
+        .broadcast_bid(
+            4,
+            4096,
+            8192,
+            "workload-uuid-abc".to_string(),
+            String::new(),
+        )
         .await;
     let duration = start_time.elapsed();
 

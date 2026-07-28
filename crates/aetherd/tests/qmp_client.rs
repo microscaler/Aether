@@ -192,7 +192,9 @@ async fn nbd_server_start_parses_ipv4_host_and_port() -> TestResult {
     let (path, listener) = bind_socket(&dir, "s.sock")?;
     let server = tokio::spawn(mock_qmp(listener, CAPS_OK, "{\"return\": {}}\n"));
 
-    QmpClient::new(path).nbd_server_start("127.0.0.1:10809").await?;
+    QmpClient::new(path)
+        .nbd_server_start("127.0.0.1:10809")
+        .await?;
 
     let cmd = server.await?.ok_or("no command captured")?;
     assert!(cmd.contains("nbd-server-start"), "cmd was: {cmd}");

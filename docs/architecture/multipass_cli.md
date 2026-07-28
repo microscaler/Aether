@@ -1,5 +1,10 @@
 # Developer CLI Experience: Multipass-Inspired Aether CLI
 
+> **Status: naming reference only.** The command vocabulary below is an old UX
+> analogy, not a dependency or development path. Aether boots direct QEMU/KVM
+> workloads; see [Native KVM image contract](native_kvm_image_contract.md).
+> Do not add Multipass provisioning or test automation from this document.
+
 This document outlines the design and functional contracts for the **Aether Command-Line Interface (`aether` CLI)**. While Project Aether is an enterprise-focused multi-tenant compute plane, it adopts the developer-centric workflow and rapid loop patterns of **Canonical Multipass** to allow operators and platform engineers to quickly spin up, access, and manage virtual machines.
 
 ---

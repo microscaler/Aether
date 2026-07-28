@@ -12,16 +12,19 @@
 //! recovery: when a node is fenced, [`PlacementRegistry::workloads_on_node`]
 //! yields exactly the orphaned workloads that must be re-auctioned elsewhere.
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// A recorded workload placement: which node runs a workload, plus the request
 /// spec required to re-auction and re-launch it on another node.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlacementRecord {
     /// Stable workload identifier (matches the VM's `workload_uuid`).
     pub workload_uuid: String,
     /// Node currently running the workload.
     pub node_id: String,
+    /// Current node control endpoint. Observational and replaceable.
+    pub node_endpoint: String,
     /// Requested vCPUs.
     pub cpu_request: i32,
     /// Requested memory in bytes.
@@ -35,6 +38,20 @@ pub struct PlacementRecord {
     /// Stable MAC address. Preserved across recovery so DCops resolves the same
     /// IP (via its DHCP reservation) when the VM is re-launched on a new node.
     pub mac_address: String,
+    /// Runtime adapter selected by the northbound workload contract.
+    pub runtime_class: String,
+    /// Non-secret runtime configuration passed to the node adapter.
+    pub runtime_config_json: Vec<u8>,
+    /// Nodes excluded by caller policy or recovery fencing.
+    pub excluded_node_ids: Vec<String>,
+    /// Optional group that must not colocate on one node.
+    pub anti_affinity_group: String,
+    /// Infrastructure-only labels retained for reconciliation and audit.
+    pub labels: HashMap<String, String>,
+    /// Last observed guest IP.
+    pub ip_address: String,
+    /// Last runtime diagnostic.
+    pub message: String,
 }
 
 /// In-memory map of `workload_uuid -> PlacementRecord`.
@@ -54,8 +71,7 @@ impl PlacementRegistry {
 
     /// Record (or overwrite) a workload's placement.
     pub fn record(&mut self, record: PlacementRecord) {
-        self.placements
-            .insert(record.workload_uuid.clone(), record);
+        self.placements.insert(record.workload_uuid.clone(), record);
     }
 
     /// Remove a placement (e.g. on teardown), returning it if present.
@@ -90,6 +106,43 @@ impl PlacementRegistry {
         }
     }
 
+    /// Replace all observational placement/runtime fields after recovery.
+    pub fn reassign_observed(
+        &mut self,
+        workload_uuid: &str,
+        node_id: &str,
+        node_endpoint: &str,
+        ip_address: &str,
+        mac_address: &str,
+        message: &str,
+    ) -> Result<(), String> {
+        let record = self
+            .placements
+            .get_mut(workload_uuid)
+            .ok_or_else(|| format!("Workload not placed: {workload_uuid}"))?;
+        record.node_id = node_id.to_string();
+        record.node_endpoint = node_endpoint.to_string();
+        record.ip_address = ip_address.to_string();
+        if !mac_address.is_empty() {
+            record.mac_address = mac_address.to_string();
+        }
+        record.message = message.to_string();
+        Ok(())
+    }
+
+    /// Nodes currently hosting another workload in an anti-affinity group.
+    pub fn nodes_in_anti_affinity_group(&self, group: &str) -> Vec<String> {
+        if group.is_empty() {
+            return Vec::new();
+        }
+        self.placements
+            .values()
+            .filter(|record| record.anti_affinity_group == group)
+            .map(|record| record.node_id.clone())
+            .filter(|node_id| !node_id.is_empty())
+            .collect()
+    }
+
     /// Number of recorded placements.
     pub fn len(&self) -> usize {
         self.placements.len()
@@ -110,12 +163,20 @@ mod tests {
         PlacementRecord {
             workload_uuid: uuid.to_string(),
             node_id: node.to_string(),
+            node_endpoint: format!("https://{node}:50052"),
             cpu_request: 2,
             memory_request_bytes: 4 * 1024 * 1024 * 1024,
             disk_request_bytes: 20 * 1024 * 1024 * 1024,
             name: format!("vm-{uuid}"),
             image_uri: "iscsi://10.11.0.10/iqn.aether:vol1".to_string(),
             mac_address: "52:54:00:00:00:01".to_string(),
+            runtime_class: String::new(),
+            runtime_config_json: Vec::new(),
+            excluded_node_ids: Vec::new(),
+            anti_affinity_group: String::new(),
+            labels: HashMap::new(),
+            ip_address: String::new(),
+            message: String::new(),
         }
     }
 

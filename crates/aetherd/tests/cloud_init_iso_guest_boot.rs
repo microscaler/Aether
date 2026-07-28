@@ -40,8 +40,8 @@ chpasswd:
         let label = String::from_utf8_lossy(&label_bytes);
         println!("ISO Volume Label verified: '{}'", label.trim());
         assert!(
-            label.to_lowercase().contains("config-2"),
-            "Volume label must be config-2, got: {}",
+            label.to_lowercase().contains("cidata"),
+            "Volume label must be cidata, got: {}",
             label
         );
     } else {

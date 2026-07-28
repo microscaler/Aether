@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run cargo tarpaulin coverage and fail if it drops below the stored baseline.
-# Usage: ./hack/cargo-coverage.sh [--update-baseline]
+# Usage: ./hack/cargo-coverage.sh [--update-baseline] [--no-report]
 set -euo pipefail
 
 BASE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -11,9 +11,11 @@ THRESHOLD=80  # Minimum percentage to pass
 
 # Parse args
 UPDATE=false
+GENERATE_REPORT=true
 for arg in "$@"; do
     case "$arg" in
         --update-baseline) UPDATE=true ;;
+        --no-report) GENERATE_REPORT=false ;;
     esac
 done
 
@@ -44,10 +46,14 @@ fi
 
 echo "PASS: Coverage ${COVERAGE}% meets threshold ${THRESHOLD}%"
 
-# Generate human-readable markdown report
-python3 "${BASE_DIR}/hack/cobertura-to-md.py" 2>&1
-echo ""
-echo "Report: ${REPORT_MD}"
+# Generate the human-readable report for explicit coverage runs. Pre-commit uses
+# --no-report because integration-test coverage can vary slightly between runs;
+# a validation hook must not rewrite a tracked snapshot after passing.
+if [ "$GENERATE_REPORT" = true ]; then
+    python3 "${BASE_DIR}/hack/cobertura-to-md.py" 2>&1
+    echo ""
+    echo "Report: ${REPORT_MD}"
+fi
 
 # Update baseline if requested or if no baseline exists
 if [ "$UPDATE" = true ] || [ ! -f "$BASELINE_FILE" ]; then

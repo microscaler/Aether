@@ -8,12 +8,12 @@ use std::sync::Arc;
 use tonic::transport::Server;
 use tonic::Request;
 
-use aether_auth::mtls::{create_client_tls_config, create_server_tls_config};
+use aether_auth::mtls::load_runtime_mtls;
 use aether_auth::proto::aether_aggregator_client::AetherAggregatorClient;
 use aether_auth::proto::aether_node_server::AetherNodeServer;
 use aether_auth::proto::aether_storage_server::AetherStorageServer;
 use aether_auth::proto::RegisterNodeRequest;
-use aether_auth::token::TokenManager;
+use aether_auth::token::{load_runtime_token_secret, TokenManager};
 use aetherd::AetherNodeImpl;
 use tonic::transport::{ClientTlsConfig, ServerTlsConfig};
 
@@ -21,31 +21,36 @@ use tonic::transport::{ClientTlsConfig, ServerTlsConfig};
 #[allow(clippy::unwrap_used)] // Allowed strictly on entrypoint startup path
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
-    let node_id = "blade-01".to_string();
-    let local_addr: SocketAddr = "127.0.0.1:50052".parse().unwrap();
+    let node_id = std::env::var("AETHER_NODE_ID").unwrap_or_else(|_| "blade-01".to_string());
+    let local_addr: SocketAddr = std::env::var("AETHER_LISTEN_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:50052".to_string())
+        .parse()?;
 
-    let creds = aether_auth::mtls::test_pki::generate_test_creds()?;
-    let client_tls_config = create_client_tls_config(
-        &creds.ca_cert,
-        &creds.client_cert,
-        &creds.client_key,
-        "localhost",
-    );
-    let server_tls_config =
-        create_server_tls_config(&creds.ca_cert, &creds.server_cert, &creds.server_key);
+    let runtime_tls = load_runtime_mtls("AETHER_AGGREGATOR_TLS_SERVER_NAME", "aether-aggregator")
+        .map_err(std::io::Error::other)?
+        .ok_or_else(|| {
+            std::io::Error::other("Aether runtime mTLS certificate paths are not configured")
+        })?;
+    let client_tls_config = runtime_tls.client;
+    let server_tls_config = runtime_tls.server;
 
     let token_manager = Arc::new(TokenManager::new(
-        b"supersecretkeyforauthsupersecretkeyforauth".to_vec(),
+        load_runtime_token_secret(true).map_err(std::io::Error::other)?,
     ));
 
     // Storage-node role: serve the AetherStorage provisioning service instead of
     // the compute node service. Selected by AETHER_ROLE=storage.
     if std::env::var("AETHER_ROLE").as_deref() == Ok("storage") {
-        return run_storage_node(local_addr, server_tls_config, client_tls_config, token_manager)
-            .await;
+        return run_storage_node(
+            local_addr,
+            server_tls_config,
+            client_tls_config,
+            token_manager,
+        )
+        .await;
     }
 
-    let pool = "COMPUTE".to_string();
+    let pool = std::env::var("AETHER_POOL").unwrap_or_else(|_| "COMPUTE".to_string());
     let telemetry_collector = Arc::new(aetherd::telemetry::TelemetryCollector::new(
         aetherd::telemetry::TelemetryConfig::default(),
     ));
@@ -61,6 +66,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
     let iscsi_manager = Arc::new(aetherd::storage::iscsi::RealIscsiManager);
 
+    let mut runtime_registry = aetherd::runtime::RuntimeRegistry::new();
+    if std::env::var_os("AETHER_CYLON_FAR_ENDPOINT").is_some() {
+        let adapter = aetherd::runtime::cylon_far::CylonFarAdapter::from_env()?;
+        runtime_registry.register("cylon-far", Arc::new(adapter));
+        log::info!("enabled node-local cylon-far runtime adapter");
+    }
+
     // Expose Node Daemon Server API
     let daemon_service = AetherNodeImpl::new(
         node_id.clone(),
@@ -70,7 +82,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         bidder,
         migration_manager,
         iscsi_manager,
-    );
+    )
+    .with_runtime_registry(Arc::new(runtime_registry));
 
     println!("Starting Aether Node Daemon on {local_addr}");
     let server_handle = tokio::spawn(async move {
@@ -86,7 +99,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
     // Connect to Aggregator Client
-    let channel = tonic::transport::Channel::from_static("https://127.0.0.1:50051")
+    let aggregator_endpoint = std::env::var("AETHER_AGGREGATOR_ENDPOINT")
+        .unwrap_or_else(|_| "https://127.0.0.1:50051".to_string());
+    let channel = tonic::transport::Channel::from_shared(aggregator_endpoint)?
         .tls_config(client_tls_config)?
         .connect()
         .await?;
@@ -95,12 +110,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let registration = client
         .register_node(Request::new(RegisterNodeRequest {
             node_id: node_id.clone(),
-            grpc_endpoint: format!("https://{local_addr}"),
-            pool: "COMPUTE".to_string(),
+            grpc_endpoint: std::env::var("AETHER_GRPC_ENDPOINT")
+                .unwrap_or_else(|_| format!("https://{local_addr}")),
+            pool: pool.clone(),
         }))
         .await?
         .into_inner();
-    println!("Registered with Aggregator (success={})", registration.success);
+    println!(
+        "Registered with Aggregator (success={})",
+        registration.success
+    );
 
     // Keep the lease alive: without heartbeats the aggregator prunes and fences
     // this node (STONITH). Runs for the life of the process.
@@ -131,7 +150,7 @@ async fn run_storage_node(
     use aetherd::storage::iscsi_target::{IscsiTargetManager, RealIscsiTargetManager};
     use aetherd::storage::node::{StorageNode, StorageNodeConfig};
     use aetherd::storage::replication::{
-        ReplicatingZvolManager, ReplicationConfig, ReplicationManager, RealSnapshotTransport,
+        RealSnapshotTransport, ReplicatingZvolManager, ReplicationConfig, ReplicationManager,
         SystemClock,
     };
     use aetherd::storage::ZvolManager;

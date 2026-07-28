@@ -3,7 +3,7 @@
 #![deny(clippy::expect_used)]
 #![deny(clippy::panic)]
 
-use aetherd::hypervisor::qemu::{QemuConfig, QemuHypervisor};
+use aetherd::hypervisor::qemu::{QemuConfig, QemuDiskFormat, QemuHypervisor};
 use aetherd::hypervisor::Hypervisor;
 use std::time::Duration;
 use tempfile::tempdir;
@@ -51,9 +51,13 @@ async fn test_qemu_kvm_vm_lifecycle() -> Result<(), Box<dyn std::error::Error>> 
         vcpu_count: 2,
         mem_size_mib: 1024,
         disk_image_path: "/path/to/disk.img".to_string(),
+        disk_format: QemuDiskFormat::Raw,
         qmp_socket_path,
         host_tap_device: None,
         cloud_init_iso: None,
+        kernel_image_path: None,
+        initrd_image_path: None,
+        kernel_args: None,
     };
 
     let mut hypervisor = QemuHypervisor::new(

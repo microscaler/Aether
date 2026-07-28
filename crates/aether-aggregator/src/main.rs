@@ -20,47 +20,52 @@ use aether_aggregator::recovery::{
 };
 use aether_aggregator::registry::{NodeRegistry, POOL_STORAGE};
 use aether_aggregator::scheduler::Scheduler;
+use aether_aggregator::workload::{JsonWorkloadStore, WorkloadController, WorkloadStore};
 use aether_aggregator::AetherAggregatorImpl;
-use aether_auth::mtls::{create_client_tls_config, create_server_tls_config};
+use aether_auth::mtls::load_runtime_mtls;
 use aether_auth::proto::aether_aggregator_server::AetherAggregatorServer;
-use aether_auth::token::TokenManager;
+use aether_auth::token::{load_runtime_token_secret, TokenManager};
 use aether_fence::MockChassisManager;
 
 #[tokio::main]
 #[allow(clippy::unwrap_used)] // Allowed strictly on entrypoint startup path
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
-    let addr: SocketAddr = "127.0.0.1:50051".parse().unwrap();
+    let addr: SocketAddr = std::env::var("AETHER_LISTEN_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:50051".to_string())
+        .parse()?;
     println!("Starting Aether Aggregator on {addr}");
 
-    // Dynamic PKI generation for development / testing out of the box
-    let creds = aether_auth::mtls::test_pki::generate_test_creds()?;
-    let server_tls_config =
-        create_server_tls_config(&creds.ca_cert, &creds.server_cert, &creds.server_key);
-    let client_tls_config = create_client_tls_config(
-        &creds.ca_cert,
-        &creds.client_cert,
-        &creds.client_key,
-        "localhost",
-    );
-
+    let runtime_tls = load_runtime_mtls("AETHER_NODE_TLS_SERVER_NAME", "aether-node")
+        .map_err(std::io::Error::other)?
+        .ok_or_else(|| {
+            std::io::Error::other("Aether runtime mTLS certificate paths are not configured")
+        })?;
+    let server_tls_config = runtime_tls.server;
+    let client_tls_config = runtime_tls.client;
     let token_manager = Arc::new(TokenManager::new(
-        b"supersecretkeyforauthsupersecretkeyforauth".to_vec(),
+        load_runtime_token_secret(true).map_err(std::io::Error::other)?,
     ));
     let registry = Arc::new(RwLock::new(NodeRegistry::new()));
 
     // Placement registry + HA recovery pipeline. Placements are populated once the
     // place-a-workload flow records them; until then recovery is a safe no-op.
     let placements = Arc::new(RwLock::new(PlacementRegistry::new()));
-    let scheduler = Arc::new(Scheduler::new(Arc::clone(&registry), client_tls_config.clone()));
+    let scheduler = Arc::new(Scheduler::new(
+        Arc::clone(&registry),
+        client_tls_config.clone(),
+    ));
     // A single placer + dispatcher serve both initial placement and recovery, so
     // a fenced node's workloads recover through the same path they were placed by.
-    let placer: Arc<dyn WorkloadPlacer> =
-        Arc::new(AuctionPlacer::new(Arc::clone(&scheduler), Arc::clone(&registry)));
+    let placer: Arc<dyn WorkloadPlacer> = Arc::new(AuctionPlacer::new(
+        Arc::clone(&scheduler),
+        Arc::clone(&registry),
+    ));
     let dispatcher: Arc<dyn WorkloadDispatcher> = Arc::new(GrpcWorkloadDispatcher::new(
         Arc::clone(&token_manager),
         client_tls_config.clone(),
     ));
+    let admission = Arc::new(tokio::sync::Mutex::new(()));
     // Dynamic disk provisioning: for any workload placed without an image_uri,
     // the aggregator discovers a storage node from the registry and provisions a
     // volume there. No-op unless such a workload is submitted and a storage node
@@ -72,21 +77,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arc::clone(&dispatcher),
             build_identity_provider(),
         )
+        .with_admission(Arc::clone(&admission))
         .with_provisioner(Arc::new(GrpcStorageProvisioner::new(
             Arc::clone(&token_manager),
             client_tls_config.clone(),
             Arc::clone(&registry),
         ))),
     );
-    let recovery = Arc::new(RecoveryService::new(
-        Arc::clone(&placements),
-        Arc::clone(&placer),
-        Arc::clone(&dispatcher),
+    let recovery = Arc::new(
+        RecoveryService::new(
+            Arc::clone(&placements),
+            Arc::clone(&placer),
+            Arc::clone(&dispatcher),
+        )
+        .with_admission(admission),
+    );
+
+    let workload_state_path = std::env::var("AETHER_WORKLOAD_STATE_PATH")
+        .unwrap_or_else(|_| "/var/lib/aether/workloads.json".to_string());
+    let workload_store: Arc<dyn WorkloadStore> =
+        Arc::new(JsonWorkloadStore::open(workload_state_path).await?);
+    let workload_controller = Arc::new(WorkloadController::new(
+        Arc::clone(&placement_service),
+        workload_store,
     ));
+
+    let reconcile_controller = Arc::clone(&workload_controller);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+        loop {
+            interval.tick().await;
+            if let Err(error) = reconcile_controller.reconcile_all().await {
+                log::error!("workload reconciliation failed: {error}");
+            }
+        }
+    });
 
     // Background task: every 3s, prune inactive nodes, fence them out-of-band
     // (STONITH), then re-auction and recover their orphaned workloads.
     let registry_clone = Arc::clone(&registry);
+    let recovery_workload_controller = Arc::clone(&workload_controller);
     tokio::spawn(async move {
         // TODO: swap MockChassisManager for HpeIloProvider/DellIdracProvider built
         // from per-chassis out-of-band (iLO/iDRAC) credentials once OOB config is
@@ -118,6 +148,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let fenced = fencer.fence_pruned(&pruned).await;
                 for node_id in &fenced {
                     let outcome = recovery.recover_node(node_id).await;
+                    for workload_uuid in &outcome.recovered {
+                        if let Err(error) = recovery_workload_controller.get(workload_uuid).await {
+                            log::error!(
+                                "failed to persist recovered workload {workload_uuid}: {error}"
+                            );
+                        }
+                    }
                     if !outcome.recovered.is_empty() {
                         log::warn!(
                             "Recovered {} workload(s) from fenced node {node_id}",
@@ -129,8 +166,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let aggregator =
-        AetherAggregatorImpl::new(registry, token_manager).with_placement(placement_service);
+    let aggregator = AetherAggregatorImpl::new(registry, token_manager)
+        .with_placement(placement_service)
+        .with_workloads(workload_controller);
 
     Server::builder()
         .tls_config(server_tls_config)?

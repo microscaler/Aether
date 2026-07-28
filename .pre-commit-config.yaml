@@ -53,7 +53,7 @@ repos:
 
       - id: cargo-coverage
         name: cargo coverage
-        entry: hack/cargo-coverage.sh
+        entry: hack/cargo-coverage.sh --no-report
         language: script
         types: [rust]
         pass_filenames: false

@@ -125,7 +125,7 @@ impl CloudInitIsoBuilder {
                 "mkisofs",
                 "-R",
                 "-V",
-                "config-2",
+                "cidata",
                 "-o",
                 iso_path
                     .to_str()
@@ -143,7 +143,7 @@ impl CloudInitIsoBuilder {
             let mkisofs_args = [
                 "-R",
                 "-V",
-                "config-2",
+                "cidata",
                 "-o",
                 iso_path
                     .to_str()

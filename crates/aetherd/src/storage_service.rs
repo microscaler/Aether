@@ -110,7 +110,9 @@ mod tests {
 
     fn make_service() -> (AetherStorageImpl, String) {
         let node_id = "storage-01".to_string();
-        let token_manager = Arc::new(TokenManager::new(b"test-secret-key-test-secret-key".to_vec()));
+        let token_manager = Arc::new(TokenManager::new(
+            b"test-secret-key-test-secret-key".to_vec(),
+        ));
         let token = token_manager.generate_token(&node_id).unwrap();
 
         let zvols = Arc::new(MockZvolManager::try_new("tank".to_string()).unwrap());
@@ -139,7 +141,11 @@ mod tests {
             .unwrap()
             .into_inner();
 
-        assert!(resp.success, "provision should succeed: {}", resp.error_message);
+        assert!(
+            resp.success,
+            "provision should succeed: {}",
+            resp.error_message
+        );
         assert_eq!(
             resp.iscsi_uri,
             "iscsi://10.0.11.9:3260/iqn.2025-01.io.microscaler:vm-abc"
@@ -172,14 +178,19 @@ mod tests {
         .await
         .unwrap();
 
+        let deprovision_token = svc.token_manager.generate_token(&svc.node_id).unwrap();
         let resp = svc
             .deprovision_volume(Request::new(DeprovisionVolumeRequest {
-                token,
+                token: deprovision_token,
                 name: "vm-abc".to_string(),
             }))
             .await
             .unwrap()
             .into_inner();
-        assert!(resp.success, "deprovision should succeed: {}", resp.error_message);
+        assert!(
+            resp.success,
+            "deprovision should succeed: {}",
+            resp.error_message
+        );
     }
 }

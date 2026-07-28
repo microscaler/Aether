@@ -1,5 +1,13 @@
 use tonic::transport::{Certificate, ClientTlsConfig, Identity, ServerTlsConfig};
 
+/// Server and client halves of one process's mTLS identity.
+pub struct RuntimeTlsConfig {
+    /// TLS used by the process's gRPC server.
+    pub server: ServerTlsConfig,
+    /// TLS used for outbound gRPC calls.
+    pub client: ClientTlsConfig,
+}
+
 /// Creates a server TLS configuration enforcing mTLS.
 /// Rejects any connection without a client certificate signed by the provided CA.
 pub fn create_server_tls_config(
@@ -33,6 +41,54 @@ pub fn create_client_tls_config(
 /// Loads a PEM-formatted certificate or private key from the given file path.
 pub fn load_pem<P: AsRef<std::path::Path>>(path: P) -> Result<Vec<u8>, std::io::Error> {
     std::fs::read(path)
+}
+
+/// Load a deployable mTLS identity from dedicated Aether certificate files.
+///
+/// If none of the five path variables is set, returns `None` so a caller can
+/// select an explicit local-development policy. If any is set, all are required;
+/// partial TLS configuration is rejected instead of silently falling back to an
+/// unrelated CA.
+pub fn load_runtime_mtls(
+    client_server_name_env: &str,
+    default_client_server_name: &str,
+) -> Result<Option<RuntimeTlsConfig>, String> {
+    const PATH_VARIABLES: [&str; 5] = [
+        "AETHER_CA_CERT_PATH",
+        "AETHER_SERVER_CERT_PATH",
+        "AETHER_SERVER_KEY_PATH",
+        "AETHER_CLIENT_CERT_PATH",
+        "AETHER_CLIENT_KEY_PATH",
+    ];
+    if PATH_VARIABLES
+        .iter()
+        .all(|name| std::env::var_os(name).is_none())
+    {
+        return Ok(None);
+    }
+
+    let ca = read_required_env_file(PATH_VARIABLES[0])?;
+    let server_cert = read_required_env_file(PATH_VARIABLES[1])?;
+    let server_key = read_required_env_file(PATH_VARIABLES[2])?;
+    let client_cert = read_required_env_file(PATH_VARIABLES[3])?;
+    let client_key = read_required_env_file(PATH_VARIABLES[4])?;
+    let client_server_name = std::env::var(client_server_name_env)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| default_client_server_name.to_string());
+
+    Ok(Some(RuntimeTlsConfig {
+        server: create_server_tls_config(&ca, &server_cert, &server_key),
+        client: create_client_tls_config(&ca, &client_cert, &client_key, &client_server_name),
+    }))
+}
+
+fn read_required_env_file(name: &str) -> Result<Vec<u8>, String> {
+    let path = std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| format!("{name} is required when Aether mTLS is configured"))?;
+    std::fs::read(&path).map_err(|error| format!("failed to read {name} at {path}: {error}"))
 }
 
 /// Dynamic test helper module for generating self-signed certificates.

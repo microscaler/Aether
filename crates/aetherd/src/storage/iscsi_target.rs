@@ -116,7 +116,7 @@ impl RealIscsiTargetManager {
     /// Derive a `targetcli` block backstore name from an IQN (its suffix after
     /// the last `:` / `.`), sanitised to a safe identifier.
     fn backstore_name(iqn: &str) -> String {
-        let tail = iqn.rsplit(|c| c == ':' || c == '.').next().unwrap_or(iqn);
+        let tail = iqn.rsplit([':', '.']).next().unwrap_or(iqn);
         tail.chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect()
@@ -124,7 +124,9 @@ impl RealIscsiTargetManager {
 
     /// Run one `targetcli <args...>` invocation, mapping failure to an io error.
     fn run_targetcli(args: &[String]) -> io::Result<()> {
-        let status = std::process::Command::new("targetcli").args(args).status()?;
+        let status = std::process::Command::new("targetcli")
+            .args(args)
+            .status()?;
         if status.success() {
             Ok(())
         } else {
@@ -182,11 +184,7 @@ impl IscsiTargetManager for RealIscsiTargetManager {
         tokio::task::spawn_blocking(move || {
             let backstore = Self::backstore_name(&iqn);
             // Best-effort teardown: remove the target, then its backstore.
-            let _ = Self::run_targetcli(&[
-                "/iscsi".to_string(),
-                "delete".to_string(),
-                iqn.clone(),
-            ]);
+            let _ = Self::run_targetcli(&["/iscsi".to_string(), "delete".to_string(), iqn.clone()]);
             let _ = Self::run_targetcli(&[
                 "/backstores/block".to_string(),
                 "delete".to_string(),

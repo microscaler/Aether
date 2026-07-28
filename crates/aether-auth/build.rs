@@ -7,11 +7,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // proto changes leave stale generated code (missing new messages/RPCs).
     println!("cargo:rerun-if-changed=../../proto/aether.proto");
     println!("cargo:rerun-if-changed=../../proto/csi.proto");
+    println!("cargo:rerun-if-changed=../../proto/cylon.proto");
     println!("cargo:rerun-if-changed=build.rs");
 
     tonic_prost_build::configure().compile_protos(
         &["../../proto/aether.proto", "../../proto/csi.proto"],
         &["../../proto"],
     )?;
+    tonic_prost_build::configure()
+        .compile_protos(&["../../proto/cylon.proto"], &["../../proto"])?;
     Ok(())
 }

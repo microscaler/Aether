@@ -24,12 +24,15 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Mutex;
 use tokio::sync::RwLock;
 use tonic::transport::{Channel, ClientTlsConfig};
 
 use aether_auth::proto::aether_node_client::AetherNodeClient;
 use aether_auth::proto::aether_storage_client::AetherStorageClient;
-use aether_auth::proto::{ExecuteVmRequest, ProvisionVolumeRequest};
+use aether_auth::proto::{
+    ExecuteVmRequest, ListVMsRequest, ProvisionVolumeRequest, TeardownVmRequest,
+};
 use aether_auth::token::TokenManager;
 
 /// A node selected by an auction to (re)host a workload.
@@ -44,21 +47,55 @@ pub struct PlacementTarget {
 /// Chooses a node to (re)place a workload on, via the reverse-bid auction.
 #[async_trait]
 pub trait WorkloadPlacer: Send + Sync {
-    /// Auction `spec` across the cluster, excluding `exclude_node`; return the
+    /// Auction `spec` across the cluster, excluding `excluded_nodes`; return the
     /// winning target, or `None` if no node currently has capacity.
     async fn select_target(
         &self,
         spec: &PlacementRecord,
-        exclude_node: &str,
+        excluded_nodes: &[String],
     ) -> Result<Option<PlacementTarget>, String>;
+}
+
+/// Observation returned by a successful node runtime operation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DispatchObservation {
+    /// Runtime state reported by the node.
+    pub state: String,
+    /// Runtime diagnostic message.
+    pub message: String,
+    /// Guest IP when known.
+    pub ip_address: String,
+    /// Guest MAC when known.
+    pub mac_address: String,
 }
 
 /// Launches a workload on a node (aetherd `ExecuteVM`).
 #[async_trait]
 pub trait WorkloadDispatcher: Send + Sync {
     /// Launch `spec` on `target`.
-    async fn dispatch(&self, target: &PlacementTarget, spec: &PlacementRecord)
-        -> Result<(), String>;
+    async fn dispatch(
+        &self,
+        target: &PlacementTarget,
+        spec: &PlacementRecord,
+    ) -> Result<DispatchObservation, String>;
+
+    /// Observe one workload on its current node.
+    async fn observe(
+        &self,
+        _target: &PlacementTarget,
+        _workload_uuid: &str,
+    ) -> Result<DispatchObservation, String> {
+        Err("runtime observation is not implemented".to_string())
+    }
+
+    /// Tear down one workload on its current node.
+    async fn teardown(
+        &self,
+        _target: &PlacementTarget,
+        _spec: &PlacementRecord,
+    ) -> Result<bool, String> {
+        Err("runtime teardown is not implemented".to_string())
+    }
 }
 
 /// Provisions a network-attached disk for a workload on a storage node
@@ -87,6 +124,7 @@ pub struct RecoveryService {
     placements: Arc<RwLock<PlacementRegistry>>,
     placer: Arc<dyn WorkloadPlacer>,
     dispatcher: Arc<dyn WorkloadDispatcher>,
+    admission: Arc<Mutex<()>>,
 }
 
 impl RecoveryService {
@@ -101,7 +139,16 @@ impl RecoveryService {
             placements,
             placer,
             dispatcher,
+            admission: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Share the admission lease used by initial placement. This serializes
+    /// recovery auctions with new admissions so neither can act on the same
+    /// pre-dispatch capacity snapshot.
+    pub fn with_admission(mut self, admission: Arc<Mutex<()>>) -> Self {
+        self.admission = admission;
+        self
     }
 
     /// Recover every workload orphaned by `dead_node_id`. Best-effort: a failure
@@ -115,15 +162,25 @@ impl RecoveryService {
 
         let mut outcome = RecoveryOutcome::default();
         for orphan in orphans {
+            let _admission = self.admission.lock().await;
             let uuid = orphan.workload_uuid.clone();
-            match self.placer.select_target(&orphan, dead_node_id).await {
+            let anti_affinity_nodes = self
+                .placements
+                .read()
+                .await
+                .nodes_in_anti_affinity_group(&orphan.anti_affinity_group);
+            let excluded = recovery_exclusions(&orphan, dead_node_id, &anti_affinity_nodes);
+            match self.placer.select_target(&orphan, &excluded).await {
                 Ok(Some(target)) => match self.dispatcher.dispatch(&target, &orphan).await {
-                    Ok(()) => {
-                        let _ = self
-                            .placements
-                            .write()
-                            .await
-                            .reassign(&uuid, &target.node_id);
+                    Ok(observation) => {
+                        let _ = self.placements.write().await.reassign_observed(
+                            &uuid,
+                            &target.node_id,
+                            &target.grpc_endpoint,
+                            &observation.ip_address,
+                            &observation.mac_address,
+                            &observation.message,
+                        );
                         log::warn!("Recovered workload {uuid} onto {}", target.node_id);
                         outcome.recovered.push(uuid);
                     }
@@ -161,6 +218,16 @@ pub struct WorkloadSpec {
     pub disk_request_bytes: i64,
     /// Backing image URI.
     pub image_uri: String,
+    /// Node-local runtime adapter.
+    pub runtime_class: String,
+    /// Non-secret runtime configuration.
+    pub runtime_config_json: Vec<u8>,
+    /// Caller-specified nodes that may not host this workload.
+    pub excluded_node_ids: Vec<String>,
+    /// Optional anti-affinity group.
+    pub anti_affinity_group: String,
+    /// Infrastructure labels.
+    pub labels: HashMap<String, String>,
 }
 
 /// Places new workloads: auction → dispatch → record. Shares the placer,
@@ -172,6 +239,7 @@ pub struct PlacementService {
     dispatcher: Arc<dyn WorkloadDispatcher>,
     identity: Arc<dyn NetworkIdentityProvider>,
     provisioner: Option<Arc<dyn StorageProvisioner>>,
+    admission: Arc<Mutex<()>>,
 }
 
 impl PlacementService {
@@ -188,7 +256,14 @@ impl PlacementService {
             dispatcher,
             identity,
             provisioner: None,
+            admission: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Use a cluster-controller admission lease shared with recovery.
+    pub fn with_admission(mut self, admission: Arc<Mutex<()>>) -> Self {
+        self.admission = admission;
+        self
     }
 
     /// Attach a storage provisioner. When set, [`Self::place`] provisions a disk
@@ -203,6 +278,14 @@ impl PlacementService {
     /// cluster, dispatch to the winner, and record the placement. Returns the
     /// winning node id.
     pub async fn place(&self, spec: WorkloadSpec) -> Result<String, String> {
+        // One transaction spans policy evaluation, auction, dispatch, and the
+        // placement-ledger commit. This is the single-aggregator equivalent of
+        // an admission lease and prevents concurrent requests from both acting
+        // on the same pre-dispatch capacity snapshot.
+        let _admission = self.admission.lock().await;
+        if let Some(existing) = self.placements.read().await.get(&spec.workload_uuid) {
+            return Ok(existing.node_id.clone());
+        }
         // If the caller didn't supply a disk and a provisioner is configured,
         // provision one on a storage node and boot from the returned URI. Keyed
         // on the workload uuid so a retried placement reuses the same volume.
@@ -225,26 +308,146 @@ impl PlacementService {
         let mut record = PlacementRecord {
             workload_uuid: spec.workload_uuid,
             node_id: String::new(),
+            node_endpoint: String::new(),
             cpu_request: spec.cpu_request,
             memory_request_bytes: spec.memory_request_bytes,
             disk_request_bytes: spec.disk_request_bytes,
             name: spec.name,
             image_uri,
             mac_address,
+            runtime_class: spec.runtime_class,
+            runtime_config_json: spec.runtime_config_json,
+            excluded_node_ids: spec.excluded_node_ids,
+            anti_affinity_group: spec.anti_affinity_group,
+            labels: spec.labels,
+            ip_address: String::new(),
+            message: String::new(),
         };
+
+        let mut excluded_nodes = record.excluded_node_ids.clone();
+        excluded_nodes.extend(
+            self.placements
+                .read()
+                .await
+                .nodes_in_anti_affinity_group(&record.anti_affinity_group),
+        );
+        excluded_nodes.sort();
+        excluded_nodes.dedup();
 
         let target = self
             .placer
-            .select_target(&record, "")
+            .select_target(&record, &excluded_nodes)
             .await?
             .ok_or_else(|| "no node has capacity for workload".to_string())?;
 
-        self.dispatcher.dispatch(&target, &record).await?;
+        let observation = self.dispatcher.dispatch(&target, &record).await?;
 
         record.node_id = target.node_id.clone();
+        record.node_endpoint = target.grpc_endpoint;
+        record.ip_address = observation.ip_address;
+        if !observation.mac_address.is_empty() {
+            record.mac_address = observation.mac_address;
+        }
+        record.message = observation.message;
         self.placements.write().await.record(record);
         Ok(target.node_id)
     }
+
+    /// Return a snapshot of one committed placement.
+    pub async fn get(&self, workload_uuid: &str) -> Option<PlacementRecord> {
+        self.placements.read().await.get(workload_uuid).cloned()
+    }
+
+    /// Rehydrate a previously durable placement without dispatching it again.
+    pub async fn restore(&self, placement: PlacementRecord) {
+        let mut placements = self.placements.write().await;
+        if placements.get(&placement.workload_uuid).is_none() {
+            placements.record(placement);
+        }
+    }
+
+    /// Reconcile one committed placement with the node runtime.
+    pub async fn observe(&self, workload_uuid: &str) -> Result<DispatchObservation, String> {
+        let record = self
+            .get(workload_uuid)
+            .await
+            .ok_or_else(|| "workload is not placed".to_string())?;
+        self.dispatcher
+            .observe(&target_for(&record), workload_uuid)
+            .await
+    }
+
+    /// Observe a committed placement, using idempotent dispatch to repair a
+    /// missing node-local runtime registration after daemon restart.
+    pub async fn reconcile(&self, workload_uuid: &str) -> Result<DispatchObservation, String> {
+        let _admission = self.admission.lock().await;
+        let record = self
+            .get(workload_uuid)
+            .await
+            .ok_or_else(|| "workload is not placed".to_string())?;
+        match self
+            .dispatcher
+            .observe(&target_for(&record), workload_uuid)
+            .await
+        {
+            Ok(observation) => Ok(observation),
+            Err(observe_error) => {
+                let observation = self
+                    .dispatcher
+                    .dispatch(&target_for(&record), &record)
+                    .await
+                    .map_err(|dispatch_error| {
+                        format!(
+                            "observe failed ({observe_error}); idempotent repair failed ({dispatch_error})"
+                        )
+                    })?;
+                let mut updated = record;
+                updated.ip_address = observation.ip_address.clone();
+                if !observation.mac_address.is_empty() {
+                    updated.mac_address = observation.mac_address.clone();
+                }
+                updated.message = observation.message.clone();
+                self.placements.write().await.record(updated);
+                Ok(observation)
+            }
+        }
+    }
+
+    /// Tear down a committed placement and remove it from the ledger on success.
+    pub async fn delete(&self, workload_uuid: &str) -> Result<bool, String> {
+        let _admission = self.admission.lock().await;
+        let Some(record) = self.get(workload_uuid).await else {
+            return Ok(false);
+        };
+        let deleted = self
+            .dispatcher
+            .teardown(&target_for(&record), &record)
+            .await?;
+        // Both a successful teardown and an authoritative "already absent"
+        // response mean the desired deleted state has converged.
+        self.placements.write().await.remove(workload_uuid);
+        Ok(deleted)
+    }
+}
+
+fn target_for(record: &PlacementRecord) -> PlacementTarget {
+    PlacementTarget {
+        node_id: record.node_id.clone(),
+        grpc_endpoint: record.node_endpoint.clone(),
+    }
+}
+
+fn recovery_exclusions(
+    record: &PlacementRecord,
+    dead_node_id: &str,
+    anti_affinity_nodes: &[String],
+) -> Vec<String> {
+    let mut excluded = record.excluded_node_ids.clone();
+    excluded.push(dead_node_id.to_string());
+    excluded.extend_from_slice(anti_affinity_nodes);
+    excluded.sort();
+    excluded.dedup();
+    excluded
 }
 
 /// Production [`WorkloadPlacer`] backed by the reverse-bid [`Scheduler`].
@@ -268,7 +471,7 @@ impl WorkloadPlacer for AuctionPlacer {
     async fn select_target(
         &self,
         spec: &PlacementRecord,
-        exclude_node: &str,
+        excluded_nodes: &[String],
     ) -> Result<Option<PlacementTarget>, String> {
         let bids = self
             .scheduler
@@ -277,13 +480,14 @@ impl WorkloadPlacer for AuctionPlacer {
                 spec.memory_request_bytes,
                 spec.disk_request_bytes,
                 spec.workload_uuid.clone(),
+                spec.runtime_class.clone(),
             )
             .await;
 
         // Never re-place onto the node we are recovering from.
         let bids: Vec<_> = bids
             .into_iter()
-            .filter(|b| b.node_id != exclude_node)
+            .filter(|bid| !excluded_nodes.contains(&bid.node_id))
             .collect();
 
         let winner = self
@@ -332,7 +536,7 @@ impl WorkloadDispatcher for GrpcWorkloadDispatcher {
         &self,
         target: &PlacementTarget,
         spec: &PlacementRecord,
-    ) -> Result<(), String> {
+    ) -> Result<DispatchObservation, String> {
         let token = self.token_manager.generate_token(&target.node_id)?;
 
         let channel = Channel::from_shared(target.grpc_endpoint.clone())
@@ -352,6 +556,8 @@ impl WorkloadDispatcher for GrpcWorkloadDispatcher {
             memory_limit_bytes: spec.memory_request_bytes,
             image_uri: spec.image_uri.clone(),
             mac_address: spec.mac_address.clone(),
+            runtime_class: spec.runtime_class.clone(),
+            runtime_config_json: spec.runtime_config_json.clone(),
         });
 
         let response = client
@@ -361,10 +567,80 @@ impl WorkloadDispatcher for GrpcWorkloadDispatcher {
             .into_inner();
 
         if response.success {
-            Ok(())
+            Ok(DispatchObservation {
+                state: "RUNNING".to_string(),
+                message: "runtime accepted workload".to_string(),
+                ip_address: response.ip_address,
+                mac_address: response.mac_address,
+            })
         } else {
-            Err(format!("ExecuteVM reported failure: {}", response.error_message))
+            Err(format!(
+                "ExecuteVM reported failure: {}",
+                response.error_message
+            ))
         }
+    }
+
+    async fn observe(
+        &self,
+        target: &PlacementTarget,
+        workload_uuid: &str,
+    ) -> Result<DispatchObservation, String> {
+        let mut client = self.client(target, Duration::from_secs(10)).await?;
+        let response = client
+            .list_v_ms(tonic::Request::new(ListVMsRequest {}))
+            .await
+            .map_err(|error| error.to_string())?
+            .into_inner();
+        let vm = response
+            .vms
+            .into_iter()
+            .find(|vm| vm.uuid == workload_uuid)
+            .ok_or_else(|| "node runtime does not contain workload".to_string())?;
+        Ok(DispatchObservation {
+            state: vm.state,
+            message: String::new(),
+            ip_address: vm.ip_address,
+            mac_address: vm.mac_address,
+        })
+    }
+
+    async fn teardown(
+        &self,
+        target: &PlacementTarget,
+        spec: &PlacementRecord,
+    ) -> Result<bool, String> {
+        let token = self.token_manager.generate_token(&target.node_id)?;
+        let mut client = self.client(target, Duration::from_secs(30)).await?;
+        let result = client
+            .teardown_vm(tonic::Request::new(TeardownVmRequest {
+                token,
+                workload_uuid: spec.workload_uuid.clone(),
+                runtime_class: spec.runtime_class.clone(),
+            }))
+            .await;
+        match result {
+            Ok(response) => Ok(response.into_inner().success),
+            Err(status) if status.code() == tonic::Code::NotFound => Ok(false),
+            Err(status) => Err(status.to_string()),
+        }
+    }
+}
+
+impl GrpcWorkloadDispatcher {
+    async fn client(
+        &self,
+        target: &PlacementTarget,
+        timeout: Duration,
+    ) -> Result<AetherNodeClient<Channel>, String> {
+        let channel = Channel::from_shared(target.grpc_endpoint.clone())
+            .map_err(|error| error.to_string())?
+            .tls_config(self.client_tls_config.clone())
+            .map_err(|error| error.to_string())?
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(timeout);
+        let connected = channel.connect().await.map_err(|error| error.to_string())?;
+        Ok(AetherNodeClient::new(connected))
     }
 }
 
@@ -448,12 +724,20 @@ mod tests {
         PlacementRecord {
             workload_uuid: uuid.to_string(),
             node_id: node.to_string(),
+            node_endpoint: format!("https://{node}:50052"),
             cpu_request: 2,
             memory_request_bytes: 1024,
             disk_request_bytes: 2048,
             name: format!("vm-{uuid}"),
             image_uri: "iscsi://x/y".to_string(),
             mac_address: "52:54:00:00:00:02".to_string(),
+            runtime_class: String::new(),
+            runtime_config_json: Vec::new(),
+            excluded_node_ids: Vec::new(),
+            anti_affinity_group: String::new(),
+            labels: HashMap::new(),
+            ip_address: String::new(),
+            message: String::new(),
         }
     }
 
@@ -468,13 +752,33 @@ mod tests {
         async fn select_target(
             &self,
             _spec: &PlacementRecord,
-            _exclude_node: &str,
+            _excluded_nodes: &[String],
         ) -> Result<Option<PlacementTarget>, String> {
             if self.fail {
                 Err("auction failed".to_string())
             } else {
                 Ok(self.target.clone())
             }
+        }
+    }
+
+    struct CapturingPlacer {
+        target: PlacementTarget,
+        exclusions: StdMutex<Vec<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl WorkloadPlacer for CapturingPlacer {
+        async fn select_target(
+            &self,
+            _spec: &PlacementRecord,
+            excluded_nodes: &[String],
+        ) -> Result<Option<PlacementTarget>, String> {
+            self.exclusions
+                .lock()
+                .unwrap()
+                .push(excluded_nodes.to_vec());
+            Ok(Some(self.target.clone()))
         }
     }
 
@@ -490,7 +794,7 @@ mod tests {
             &self,
             target: &PlacementTarget,
             spec: &PlacementRecord,
-        ) -> Result<(), String> {
+        ) -> Result<DispatchObservation, String> {
             if self.fail {
                 return Err("dispatch failed".to_string());
             }
@@ -498,7 +802,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("{}->{}", spec.workload_uuid, target.node_id));
-            Ok(())
+            Ok(DispatchObservation {
+                state: "RUNNING".to_string(),
+                message: "running".to_string(),
+                ip_address: "10.20.0.10".to_string(),
+                mac_address: spec.mac_address.clone(),
+            })
         }
     }
 
@@ -550,6 +859,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovery_preserves_explicit_and_anti_affinity_exclusions() {
+        let mut orphan = rec("w1", "blade-3");
+        orphan.excluded_node_ids = vec!["blade-5".to_string()];
+        orphan.anti_affinity_group = "colony-a".to_string();
+        let mut peer = rec("w2", "blade-8");
+        peer.anti_affinity_group = "colony-a".to_string();
+        let placements = registry_with(&[orphan, peer]).await;
+        let placer = Arc::new(CapturingPlacer {
+            target: target("blade-9"),
+            exclusions: StdMutex::new(Vec::new()),
+        });
+        let svc = RecoveryService::new(
+            placements,
+            placer.clone(),
+            Arc::new(MockDispatcher {
+                fail: false,
+                dispatched: StdMutex::new(Vec::new()),
+            }),
+        );
+
+        let outcome = svc.recover_node("blade-3").await;
+
+        assert_eq!(outcome.recovered, vec!["w1".to_string()]);
+        assert_eq!(
+            placer.exclusions.lock().unwrap().as_slice(),
+            &[vec![
+                "blade-3".to_string(),
+                "blade-5".to_string(),
+                "blade-8".to_string(),
+            ]]
+        );
+    }
+
+    #[tokio::test]
     async fn no_capacity_leaves_placement_untouched() {
         let placements = registry_with(&[rec("w1", "blade-3")]).await;
         let svc = RecoveryService::new(
@@ -568,7 +911,10 @@ mod tests {
         assert_eq!(outcome.no_capacity, vec!["w1".to_string()]);
         assert!(outcome.recovered.is_empty());
         // Still recorded on the (dead) node — nothing was moved.
-        assert_eq!(placements.read().await.workloads_on_node("blade-3").len(), 1);
+        assert_eq!(
+            placements.read().await.workloads_on_node("blade-3").len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -589,7 +935,10 @@ mod tests {
         let outcome = svc.recover_node("blade-3").await;
         assert_eq!(outcome.failed, vec!["w1".to_string()]);
         // Placement unchanged: the workload is still recorded on blade-3.
-        assert_eq!(placements.read().await.workloads_on_node("blade-3").len(), 1);
+        assert_eq!(
+            placements.read().await.workloads_on_node("blade-3").len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -639,6 +988,11 @@ mod tests {
             memory_request_bytes: 1024,
             disk_request_bytes: 2048,
             image_uri: "iscsi://x/y".to_string(),
+            runtime_class: String::new(),
+            runtime_config_json: Vec::new(),
+            excluded_node_ids: Vec::new(),
+            anti_affinity_group: String::new(),
+            labels: HashMap::new(),
         }
     }
 
@@ -731,6 +1085,11 @@ mod tests {
             memory_request_bytes: 1024,
             disk_request_bytes: 4096,
             image_uri: String::new(),
+            runtime_class: String::new(),
+            runtime_config_json: Vec::new(),
+            excluded_node_ids: Vec::new(),
+            anti_affinity_group: String::new(),
+            labels: HashMap::new(),
         }
     }
 

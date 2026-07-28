@@ -28,7 +28,11 @@ async fn create_zvol_writes_backing_file_of_requested_size() -> TestResult {
 
     assert!(Path::new(&path).exists(), "backing file should exist");
     let meta = std::fs::metadata(&path)?;
-    assert_eq!(meta.len(), 8192, "sparse file should have the requested length");
+    assert_eq!(
+        meta.len(),
+        8192,
+        "sparse file should have the requested length"
+    );
     Ok(())
 }
 

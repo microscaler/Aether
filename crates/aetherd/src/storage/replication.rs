@@ -74,7 +74,11 @@ pub struct ReplicationTarget {
 
 impl ReplicationTarget {
     /// Convenience constructor.
-    pub fn new(host: impl Into<String>, user: impl Into<String>, dataset: impl Into<String>) -> Self {
+    pub fn new(
+        host: impl Into<String>,
+        user: impl Into<String>,
+        dataset: impl Into<String>,
+    ) -> Self {
         Self {
             host: host.into(),
             user: user.into(),
@@ -311,7 +315,12 @@ impl ZfsReplicator {
             None => ReplicationReport::Full { snapshot: label },
             Some(from) => ReplicationReport::Incremental { from, to: label },
         };
-        log::info!("replicated {} -> {}: {:?}", self.dataset, self.target.host, report);
+        log::info!(
+            "replicated {} -> {}: {:?}",
+            self.dataset,
+            self.target.host,
+            report
+        );
         Ok(report)
     }
 
@@ -582,7 +591,10 @@ mod zfs_replication_tests {
         let full = TransferKind::Full {
             snapshot: "repl-1".to_string(),
         };
-        assert_eq!(full.send_args("tank/vm-abc"), vec!["send", "tank/vm-abc@repl-1"]);
+        assert_eq!(
+            full.send_args("tank/vm-abc"),
+            vec!["send", "tank/vm-abc@repl-1"]
+        );
 
         let inc = TransferKind::Incremental {
             from: "repl-1".to_string(),
@@ -736,7 +748,10 @@ mod zfs_replication_tests {
             Some(("tank/vm-abc".to_string(), "vm-abc".to_string()))
         );
         // Non-ZVOL images are not replicated locally.
-        assert_eq!(parse_zvol_device("iscsi://10.0.0.5/iqn.2024-01.io:target"), None);
+        assert_eq!(
+            parse_zvol_device("iscsi://10.0.0.5/iqn.2024-01.io:target"),
+            None
+        );
         assert_eq!(parse_zvol_device("/var/lib/aether/rootfs.img"), None);
         assert_eq!(parse_zvol_device("/dev/zvol/tank"), None); // missing volume name
     }

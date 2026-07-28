@@ -36,6 +36,7 @@ impl Scheduler {
         memory_bytes: i64,
         disk_bytes: i64,
         workload_uuid: String,
+        runtime_class: String,
     ) -> Vec<BidResponse> {
         // Only bid nodes that can host workloads; storage nodes are excluded.
         let active_nodes = {
@@ -48,6 +49,7 @@ impl Scheduler {
         for node in active_nodes {
             let tls_config = self.client_tls_config.clone();
             let workload_uuid_clone = workload_uuid.clone();
+            let runtime_class_clone = runtime_class.clone();
             let grpc_endpoint = node.grpc_endpoint.clone();
             let node_id = node.node_id.clone();
 
@@ -68,6 +70,7 @@ impl Scheduler {
                         cpu_request: cpu,
                         memory_request_bytes: memory_bytes,
                         disk_request_bytes: disk_bytes,
+                        runtime_class: runtime_class_clone,
                     });
 
                     let response = client
@@ -182,7 +185,7 @@ mod tests {
 
         let scheduler = Scheduler::new(registry, client_tls);
         let bids = scheduler
-            .broadcast_bid(2, 1024, 2048, "uuid-123".to_string())
+            .broadcast_bid(2, 1024, 2048, "uuid-123".to_string(), String::new())
             .await;
 
         assert_eq!(bids.len(), 0);

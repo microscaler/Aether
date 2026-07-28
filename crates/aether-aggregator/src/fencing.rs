@@ -115,8 +115,14 @@ mod tests {
             .await;
 
         assert_eq!(fenced, vec!["blade-3".to_string(), "blade-8".to_string()]);
-        assert_eq!(mock.get_power_status(3).await.unwrap(), PowerStatus::PoweredOff);
-        assert_eq!(mock.get_power_status(8).await.unwrap(), PowerStatus::PoweredOff);
+        assert_eq!(
+            mock.get_power_status(3).await.unwrap(),
+            PowerStatus::PoweredOff
+        );
+        assert_eq!(
+            mock.get_power_status(8).await.unwrap(),
+            PowerStatus::PoweredOff
+        );
     }
 
     #[tokio::test]
@@ -130,7 +136,10 @@ mod tests {
 
         // The bad id is skipped; the valid one is still fenced.
         assert_eq!(fenced, vec!["blade-2".to_string()]);
-        assert_eq!(mock.get_power_status(2).await.unwrap(), PowerStatus::PoweredOff);
+        assert_eq!(
+            mock.get_power_status(2).await.unwrap(),
+            PowerStatus::PoweredOff
+        );
     }
 
     #[tokio::test]
@@ -163,8 +172,14 @@ mod tests {
             .await;
 
         assert_eq!(fenced, vec!["blade-8".to_string()]);
-        assert_eq!(mock.get_power_status(8).await.unwrap(), PowerStatus::PoweredOff);
+        assert_eq!(
+            mock.get_power_status(8).await.unwrap(),
+            PowerStatus::PoweredOff
+        );
         // The vetoed node was never acted upon — its slot stays at the default.
-        assert_eq!(mock.get_power_status(3).await.unwrap(), PowerStatus::Unknown);
+        assert_eq!(
+            mock.get_power_status(3).await.unwrap(),
+            PowerStatus::Unknown
+        );
     }
 }

@@ -101,8 +101,14 @@ fn collect_falls_back_when_sources_missing() -> TestResult {
     std::fs::write(&nvme, "30000\n")?;
 
     let config = TelemetryConfig {
-        loadavg_path: dir.join("does-not-exist-loadavg").to_string_lossy().into_owned(),
-        meminfo_path: dir.join("does-not-exist-meminfo").to_string_lossy().into_owned(),
+        loadavg_path: dir
+            .join("does-not-exist-loadavg")
+            .to_string_lossy()
+            .into_owned(),
+        meminfo_path: dir
+            .join("does-not-exist-meminfo")
+            .to_string_lossy()
+            .into_owned(),
         nvme_temp_path: nvme.to_string_lossy().into_owned(),
         mount_point: dir.join("no-such-mount").to_string_lossy().into_owned(),
     };
