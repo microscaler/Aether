@@ -60,7 +60,7 @@ jobs:
 
       # 2. Build & Test
       - name: Install nextest
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@v2.85.5
         with:
           tool: nextest
 
